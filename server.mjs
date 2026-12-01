@@ -20,6 +20,11 @@ const app = createApp({
 
 const server = http.createServer(app.handler);
 
+// 防御慢速连接耗尽攻击 (Slowloris)
+server.headersTimeout = 10_000;
+server.requestTimeout = 15_000;
+server.keepAliveTimeout = 5_000;
+
 server.on('clientError', (err, socket) => {
   if (err.code === 'ECONNRESET' || !socket.writable) return;
   socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
