@@ -425,3 +425,98 @@ test('独立 IP 点击去重统计：同一 IP 多次访问不重复计数，不
     await srv.close();
   }
 });
+
+test('顺畅访问优化：客户端并发测速选线 HTML (过滤已知死链)、附加参数透传不覆盖原参、以及微信/QQ 防拦引导验证', async () => {
+  const deadNode = await startMockUpstream('403');
+  const fastNode = await startMockUpstream('ok');
+  const backupNode = await startMockUpstream('ok');
+  const srv = await startTestServer({ allowPrivateHealthCheck: true });
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+  };
+
+  try {
+    const login = await fetch(`${srv.baseUrl}/admin/api/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...headers, Cookie: cookie };
+
+    await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        slug: 'go',
+        urls: [deadNode.url, fastNode.url, backupNode.url],
+        smart_route: true,
+        wechat_tip: true,
+      }),
+    });
+
+    // 1. 服务端先巡检剔除 403 死链 deadNode
+    await fetch(`${srv.baseUrl}/admin/api/health-check`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ slug: 'go' }),
+    });
+
+    // 2. 微信内置浏览器访问 -> 返回「在默认浏览器中打开」防拦引导页，脚本无语法错误
+    const wxRes = await fetch(`${srv.baseUrl}/go?invite=888`, {
+      redirect: 'manual',
+      headers: {
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) MicroMessenger/8.0.50',
+      },
+    });
+    assert.equal(wxRes.status, 200);
+    const wxHtml = await wxRes.text();
+    assert.ok(wxHtml.includes('在默认浏览器中打开'));
+    const wxScript = wxHtml.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+    assert.ok(wxScript);
+    assert.doesNotThrow(() => new vm.Script(wxScript[1]));
+
+    // 3. 普通手机浏览器访问 (带额外参数 ?invite=888&channel=hack) -> 返回客户端并发测速页，
+    //    已自动剔除 deadNode，包含 fastNode 与 backupNode，保留原 channel 参数并合并透传 invite=888
+    const browserRes = await fetch(`${srv.baseUrl}/go?invite=888&channel=hack`, {
+      redirect: 'manual',
+      headers: {
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148 Safari/604.1',
+      },
+    });
+    assert.equal(browserRes.status, 200);
+    const raceHtml = await browserRes.text();
+    assert.equal(raceHtml.includes(deadNode.url), false, '服务端已确认 403 失效的节点不应下发给客户端');
+    assert.ok(raceHtml.includes('channel=bf3747a95cd9'), '原始 channel 参数不可被外部覆盖');
+    assert.ok(raceHtml.includes('invite=888'), '附加参数 invite=888 应自动透传');
+    const raceScript = raceHtml.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+    assert.ok(raceScript);
+    assert.doesNotThrow(() => new vm.Script(raceScript[1]));
+
+    // 4. 当仅剩 1 条存活节点时，浏览器访问无需渲染测速页，直接 0ms 返回 HTTP 302 直达！
+    backupNode.setMode('502');
+    await fetch(`${srv.baseUrl}/admin/api/health-check`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ slug: 'go' }),
+    });
+    const singleAliveRes = await fetch(`${srv.baseUrl}/go?invite=777`, {
+      redirect: 'manual',
+      headers: {
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0',
+      },
+    });
+    assert.equal(singleAliveRes.status, 302);
+    assert.ok((singleAliveRes.headers.get('location') || '').includes('invite=777'));
+  } finally {
+    await srv.close();
+    await deadNode.close();
+    await fastNode.close();
+    await backupNode.close();
+  }
+});

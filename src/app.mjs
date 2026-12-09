@@ -437,6 +437,8 @@ export function createApp(options = {}) {
       note TEXT NOT NULL DEFAULT '',
       enabled INTEGER NOT NULL DEFAULT 1,
       locked INTEGER NOT NULL DEFAULT 0,
+      smart_route INTEGER NOT NULL DEFAULT 1,
+      wechat_tip INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_accessed_at TEXT
@@ -485,6 +487,12 @@ export function createApp(options = {}) {
   if (!linkColumns.some((col) => col.name === 'targets_json')) {
     db.exec("ALTER TABLE links ADD COLUMN targets_json TEXT NOT NULL DEFAULT '[]';");
   }
+  if (!linkColumns.some((col) => col.name === 'smart_route')) {
+    db.exec('ALTER TABLE links ADD COLUMN smart_route INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!linkColumns.some((col) => col.name === 'wechat_tip')) {
+    db.exec('ALTER TABLE links ADD COLUMN wechat_tip INTEGER NOT NULL DEFAULT 0;');
+  }
   const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all();
   if (!sessionColumns.some((col) => col.name === 'ip')) {
     db.exec("ALTER TABLE sessions ADD COLUMN ip TEXT NOT NULL DEFAULT '';");
@@ -495,7 +503,7 @@ export function createApp(options = {}) {
 
   const stmts = {
     getBySlug: db.prepare(
-      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links WHERE slug = ?'
+      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links WHERE slug = ?'
     ),
     recordClick: db.prepare(
       'UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE slug = ?'
@@ -509,18 +517,18 @@ export function createApp(options = {}) {
     clearClickIpsBySlug: db.prepare('DELETE FROM link_click_ips WHERE slug = ?'),
     renameClickIpsSlug: db.prepare('UPDATE OR IGNORE link_click_ips SET slug = ? WHERE slug = ?'),
     listAll: db.prepare(
-      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
+      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
     ),
     listEnabled: db.prepare(
-      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
+      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
     ),
     insert: db.prepare(`
-      INSERT INTO links (slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     updateSameSlug: db.prepare(`
       UPDATE links
-      SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, updated_at = ?, last_accessed_at = ?
+      SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, smart_route = ?, wechat_tip = ?, updated_at = ?, last_accessed_at = ?
       WHERE slug = ?
     `),
     // 乐观锁回写探测状态：仅当 updated_at 未变时才更新，绝不覆盖管理员在探测期间做出的手工修改
@@ -533,8 +541,8 @@ export function createApp(options = {}) {
     toggleLocked: db.prepare('UPDATE links SET locked = ?, updated_at = ? WHERE slug = ?'),
     remove: db.prepare('DELETE FROM links WHERE slug = ?'),
     upsertImport: db.prepare(`
-      INSERT INTO links (slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slug) DO UPDATE SET
         url = excluded.url,
         targets_json = excluded.targets_json,
@@ -542,6 +550,8 @@ export function createApp(options = {}) {
         clicks = MAX(links.clicks, excluded.clicks),
         note = excluded.note,
         enabled = excluded.enabled,
+        smart_route = excluded.smart_route,
+        wechat_tip = excluded.wechat_tip,
         updated_at = excluded.updated_at
       WHERE links.locked = 0
     `),
@@ -682,6 +692,8 @@ export function createApp(options = {}) {
       note: row.note ? String(row.note) : '',
       enabled: Number(row.enabled) === 0 ? 0 : 1,
       locked: Number(row.locked) === 1 ? 1 : 0,
+      smart_route: row.smart_route === undefined || row.smart_route === null ? 1 : (Number(row.smart_route) === 0 ? 0 : 1),
+      wechat_tip: Number(row.wechat_tip) === 1 ? 1 : 0,
       created_at: String(row.created_at || ''),
       updated_at: String(row.updated_at || ''),
       last_accessed_at: row.last_accessed_at ? String(row.last_accessed_at) : null,
@@ -1593,6 +1605,8 @@ export function createApp(options = {}) {
         const note = stripInvisibleChars(body.note || '').slice(0, 200);
         const enabled = body.enabled === false || body.enabled === 0 ? 0 : 1;
         const locked = body.locked ? 1 : 0;
+        const smartRoute = body.smart_route === false || body.smart_route === 0 ? 0 : 1;
+        const wechatTip = body.wechat_tip ? 1 : 0;
 
         stmts.insert.run(
           slugCheck.slug,
@@ -1603,6 +1617,8 @@ export function createApp(options = {}) {
           note,
           enabled,
           locked,
+          smartRoute,
+          wechatTip,
           now,
           now,
           null
@@ -1659,6 +1675,14 @@ export function createApp(options = {}) {
               ? 0
               : 1;
         const nextLocked = body.locked === undefined ? existing.locked : body.locked ? 1 : 0;
+        const nextSmartRoute =
+          body.smart_route === undefined
+            ? existing.smart_route
+            : body.smart_route === false || body.smart_route === 0
+              ? 0
+              : 1;
+        const nextWechatTip =
+          body.wechat_tip === undefined ? existing.wechat_tip : body.wechat_tip ? 1 : 0;
         const nextNote = stripInvisibleChars(body.note || '').slice(0, 200);
         const targetsJson = JSON.stringify(targetsCheck.targets);
 
@@ -1680,6 +1704,8 @@ export function createApp(options = {}) {
               nextNote,
               nextEnabled,
               nextLocked,
+              nextSmartRoute,
+              nextWechatTip,
               existing.created_at,
               now,
               nextLastAccessed
@@ -1706,6 +1732,8 @@ export function createApp(options = {}) {
             nextNote,
             nextEnabled,
             nextLocked,
+            nextSmartRoute,
+            nextWechatTip,
             now,
             nextLastAccessed,
             newCheck.slug
@@ -1846,6 +1874,8 @@ export function createApp(options = {}) {
               stripInvisibleChars(raw.note || '').slice(0, 200),
               raw.enabled === 0 || raw.enabled === false ? 0 : 1,
               raw.locked ? 1 : 0,
+              raw.smart_route === 0 || raw.smart_route === false ? 0 : 1,
+              raw.wechat_tip ? 1 : 0,
               createdAt,
               now,
               lastAccessedAt
@@ -2524,6 +2554,16 @@ export function createApp(options = {}) {
         </div>
 
         <div class="form-group checkbox-row">
+          <input id="smartRouteCheckbox" type="checkbox" checked style="width: 16px; height: 16px;" />
+          <label for="smartRouteCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">开启「客户端极速测速选线」（填多个备用网址时，由访客浏览器现场并发挑选当地最快可用线路，自动绕过地区被墙域名）</label>
+        </div>
+
+        <div class="form-group checkbox-row">
+          <input id="wechatTipCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
+          <label for="wechatTipCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">微信 / QQ 内打开时提示「在系统浏览器中打开」（适合安装包下载或易被微信拦截的落地页）</label>
+        </div>
+
+        <div class="form-group checkbox-row">
           <input id="lockLinkCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
           <label for="lockLinkCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">保存后开启「防篡改锁」（禁止人工误改或删除，不影响系统在上方备用池内自动切换）</label>
         </div>
@@ -3113,6 +3153,8 @@ export function createApp(options = {}) {
         updateCandidateCountHint();
         document.getElementById('statusCodeSelect').value = isEdit ? String(editItem.status_code) : '302';
         document.getElementById('noteInput').value = isEdit ? (editItem.note || '') : '';
+        document.getElementById('smartRouteCheckbox').checked = isEdit ? (editItem.smart_route !== 0) : true;
+        document.getElementById('wechatTipCheckbox').checked = isEdit ? Boolean(editItem.wechat_tip) : false;
         document.getElementById('lockLinkCheckbox').checked = isEdit ? Boolean(editItem.locked) : false;
         document.getElementById('resetClicksCheckbox').checked = false;
         document.getElementById('editExtraOptions').classList.toggle('hidden', !isEdit);
@@ -3397,6 +3439,8 @@ export function createApp(options = {}) {
           urls: lines,
           status_code: Number(document.getElementById('statusCodeSelect').value),
           note: document.getElementById('noteInput').value.trim(),
+          smart_route: document.getElementById('smartRouteCheckbox').checked,
+          wechat_tip: document.getElementById('wechatTipCheckbox').checked,
           locked: document.getElementById('lockLinkCheckbox').checked
         };
         var saveBtn = document.getElementById('saveLinkBtn');
@@ -3494,6 +3538,332 @@ export function createApp(options = {}) {
     res.end(html);
   }
 
+  function mergeIncomingQuery(targetUrlStr, incomingSearchParams) {
+    if (!incomingSearchParams) return targetUrlStr;
+    let hasIncoming = false;
+    for (const _ of incomingSearchParams.keys()) {
+      hasIncoming = true;
+      break;
+    }
+    if (!hasIncoming) return targetUrlStr;
+
+    try {
+      const u = new URL(targetUrlStr);
+      for (const [k, v] of incomingSearchParams.entries()) {
+        if (!u.searchParams.has(k)) {
+          u.searchParams.append(k, v);
+        }
+      }
+      return u.toString();
+    } catch {
+      return targetUrlStr;
+    }
+  }
+
+  function isWechatOrQqInApp(ua) {
+    if (!ua) return false;
+    return /MicroMessenger\/| QQ\/|V1_AND_SQ_|V1_IPH_SQ_/i.test(String(ua));
+  }
+
+  function sendWechatGuideHtml(res, currentUrl) {
+    const nonce = crypto.randomBytes(16).toString('base64');
+    const safeUrlJson = JSON.stringify(currentUrl).replace(/</g, '\\u003c');
+    const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>请在浏览器中打开</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .arrow-bar {
+      width: 100%;
+      text-align: right;
+      padding: 4px 12px 18px;
+      font-size: 16px;
+      font-weight: 600;
+      color: #38bdf8;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 16px;
+      max-width: 420px;
+      width: 100%;
+      padding: 28px 24px;
+      margin-top: 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+    }
+    h1 { font-size: 20px; margin-bottom: 14px; color: #fff; }
+    .step {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+      font-size: 15px;
+      color: #cbd5e1;
+      line-height: 1.5;
+    }
+    .num {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .copy-btn {
+      margin-top: 16px;
+      width: 100%;
+      padding: 11px 16px;
+      border-radius: 10px;
+      border: none;
+      background: #2563eb;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tip { margin-top: 10px; font-size: 12px; color: #94a3b8; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="arrow-bar">点击右上角 ··· 在浏览器打开 ↗</div>
+  <div class="card">
+    <h1>为保障顺畅访问与下载</h1>
+    <div class="step"><span class="num">1</span><span>点击屏幕右上角的 <strong>···</strong> 菜单按钮</span></div>
+    <div class="step"><span class="num">2</span><span>选择 <strong>「在默认浏览器中打开」</strong> 即可立即进入</span></div>
+    <button id="copyUrlBtn" class="copy-btn" type="button">或者点此复制链接到浏览器打开</button>
+    <div id="copyTip" class="tip"></div>
+  </div>
+  <script nonce="${nonce}">
+    (function () {
+      var target = ${safeUrlJson};
+      document.getElementById('copyUrlBtn').onclick = function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(target).then(function () {
+            document.getElementById('copyTip').textContent = '已复制成功！请打开系统浏览器粘贴访问';
+          }).catch(function () {
+            window.prompt('请手动复制链接:', target);
+          });
+        } else {
+          window.prompt('请手动复制链接:', target);
+        }
+      };
+    })();
+  </script>
+</body>
+</html>`;
+
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`,
+    });
+    res.end(html);
+  }
+
+  function sendSmartRouteHtml(res, candidateUrls) {
+    const nonce = crypto.randomBytes(16).toString('base64');
+    const safeCandidatesJson = JSON.stringify(candidateUrls).replace(/</g, '\\u003c');
+    const primaryEscaped = escapeHtml(candidateUrls[0]);
+
+    // 为前 4 条候选线路生成 DNS 预解析与预连接标签，进一步压缩浏览器首次握手耗时
+    const preconnectTags = candidateUrls
+      .slice(0, 4)
+      .map((u) => {
+        try {
+          const ori = escapeHtml(new URL(u).origin);
+          return `<link rel="dns-prefetch" href="${ori}" /><link rel="preconnect" href="${ori}" crossorigin />`;
+        } catch {
+          return '';
+        }
+      })
+      .join('');
+
+    const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  ${preconnectTags}
+  <noscript><meta http-equiv="refresh" content="0;url=${primaryEscaped}" /></noscript>
+  <title>正在进入...</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #f8fafc;
+      color: #334155;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      padding: 24px;
+    }
+    .hidden { display: none !important; }
+    .spinner {
+      width: 32px;
+      height: 32px;
+      border: 3px solid #e2e8f0;
+      border-top-color: #2563eb;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      margin-bottom: 14px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .status-txt { font-size: 14px; color: #64748b; }
+    .manual-box {
+      margin-top: 22px;
+      max-width: 360px;
+      width: 100%;
+      text-align: center;
+    }
+    .manual-tip { font-size: 12px; color: #94a3b8; margin-bottom: 10px; }
+    .line-btn {
+      display: block;
+      width: 100%;
+      padding: 10px 14px;
+      margin-bottom: 8px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      color: #2563eb;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 500;
+    }
+  </style>
+</head>
+<body>
+  <div id="loadingBox" class="hidden" style="display:flex;flex-direction:column;align-items:center;">
+    <div class="spinner"></div>
+    <div class="status-txt">正在为您优选最快可用线路...</div>
+  </div>
+  <div id="manualLines" class="manual-box hidden">
+    <div class="manual-tip">若当前网络较慢未自动跳转，可点击下方备用线路直达：</div>
+    <div id="lineBtns"></div>
+  </div>
+  <script nonce="${nonce}">
+    (function () {
+      var urls = ${safeCandidatesJson};
+      var jumped = false;
+      function go(target) {
+        if (jumped) return;
+        jumped = true;
+        window.location.replace(target);
+      }
+      if (!urls || urls.length === 0) return;
+      if (urls.length === 1 || typeof window.fetch !== 'function' || typeof window.AbortController !== 'function') {
+        go(urls[0]);
+        return;
+      }
+
+      // 仅当测速超过 350ms 才展示加载动画（快速网络下无白屏闪烁直达）
+      setTimeout(function () {
+        if (!jumped) document.getElementById('loadingBox').classList.remove('hidden');
+      }, 350);
+
+      // 弱网超过 1.2 秒显示手动直达按钮兜底
+      var listEl = document.getElementById('lineBtns');
+      var pool = urls.slice(0, 6);
+      pool.forEach(function (u, idx) {
+        var a = document.createElement('a');
+        a.className = 'line-btn';
+        a.href = u;
+        a.rel = 'noopener noreferrer';
+        a.textContent = '点击进入备用线路 ' + (idx + 1);
+        listEl.appendChild(a);
+      });
+      setTimeout(function () {
+        if (!jumped) document.getElementById('manualLines').classList.remove('hidden');
+      }, 1200);
+
+      // 3 秒总超时硬兜底，确保绝不卡页面
+      var fallbackTimer = setTimeout(function () {
+        go(urls[0]);
+      }, 3000);
+
+      var controllers = [];
+      var failed = 0;
+
+      pool.forEach(function (u) {
+        var ctrl = new AbortController();
+        controllers.push(ctrl);
+        fetch(u, {
+          method: 'GET',
+          mode: 'no-cors',
+          cache: 'no-store',
+          credentials: 'omit',
+          redirect: 'follow',
+          signal: ctrl.signal
+        }).then(function () {
+          if (jumped) return;
+          clearTimeout(fallbackTimer);
+          controllers.forEach(function (c) {
+            try { c.abort(); } catch (e) {}
+          });
+          go(u);
+        }).catch(function () {
+          failed++;
+          if (!jumped && failed >= pool.length) {
+            clearTimeout(fallbackTimer);
+            go(urls[0]);
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>`;
+
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src https: http:; img-src 'self' data: https: http:; base-uri 'none'; frame-ancestors 'none'`,
+    });
+    res.end(html);
+  }
+
+  function recordUniqueIpClick(slug, clientIp) {
+    try {
+      const nowIso = new Date().toISOString();
+      const ipHash = hashClickIp(clientIp);
+      const dedupInfo = stmts.insertClickIp.run(slug, ipHash);
+      if (Number(dedupInfo.changes) > 0) {
+        stmts.recordClick.run(nowIso, slug);
+      } else {
+        stmts.touchLastAccessed.run(nowIso, slug);
+      }
+    } catch (err) {
+      console.error('Failed to record click:', err);
+    }
+  }
+
   // ==========================================================================
   // 主 HTTP 请求分发器
   // ==========================================================================
@@ -3554,11 +3924,39 @@ export function createApp(options = {}) {
         });
       }
 
-      let safeLocation = link.url;
+      // 1. 若开启了微信/QQ 防拦提示，且当前访客处于微信或 QQ 聊天内置浏览器中，展示右上角浏览器打开引导
+      if (method === 'GET' && link.wechat_tip && isWechatOrQqInApp(ctx.userAgent)) {
+        sendWechatGuideHtml(res, ctx.parsedUrl.toString());
+        recordUniqueIpClick(link.slug, ctx.clientIp);
+        return;
+      }
+
+      // 2. 若配置了多个候选网址、开启了客户端极速选线且请求来自真实浏览器 (Accept: text/html)，
+      //    下发排除已知死链后的候选池，由访客手机浏览器在当地网络并发测速选最快可用节点直达（自动绕过地区被墙域名）
+      const acceptHeader = String(req.headers.accept || '').toLowerCase();
+      if (method === 'GET' && link.smart_route && link.targets.length > 1 && acceptHeader.includes('text/html')) {
+        let alivePool = link.targets.filter((t) => t.healthy !== false).map((t) => t.url);
+        if (alivePool.length === 0) {
+          alivePool = link.targets.map((t) => t.url);
+        }
+        // 确保服务端首选的 link.url 排在首位作为兜底基准
+        const ordered = [link.url, ...alivePool.filter((u) => u !== link.url)].map((u) =>
+          mergeIncomingQuery(u, ctx.parsedUrl.searchParams)
+        );
+        if (ordered.length > 1) {
+          sendSmartRouteHtml(res, ordered);
+          recordUniqueIpClick(link.slug, ctx.clientIp);
+          return;
+        }
+      }
+
+      // 3. 单链接或常规 HTTP 302 / 301 直接跳转（并自动合并透传额外访问参数）
+      const mergedUrl = mergeIncomingQuery(link.url, ctx.parsedUrl.searchParams);
+      let safeLocation = mergedUrl;
       try {
-        safeLocation = new URL(link.url).toString();
+        safeLocation = new URL(mergedUrl).toString();
       } catch {
-        safeLocation = encodeURI(link.url);
+        safeLocation = encodeURI(mergedUrl);
       }
 
       const statusCode = link.status_code === 301 ? 301 : 302;
@@ -3576,18 +3974,7 @@ export function createApp(options = {}) {
       res.end();
 
       if (method === 'GET') {
-        try {
-          const nowIso = new Date().toISOString();
-          const ipHash = hashClickIp(ctx.clientIp);
-          const dedupInfo = stmts.insertClickIp.run(link.slug, ipHash);
-          if (Number(dedupInfo.changes) > 0) {
-            stmts.recordClick.run(nowIso, link.slug);
-          } else {
-            stmts.touchLastAccessed.run(nowIso, link.slug);
-          }
-        } catch (err) {
-          console.error('Failed to record click:', err);
-        }
+        recordUniqueIpClick(link.slug, ctx.clientIp);
       }
     } catch (err) {
       console.error('Unhandled HTTP request error:', err);
