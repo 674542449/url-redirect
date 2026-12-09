@@ -1,27 +1,31 @@
 /**
- * 独立部署版（Docker / Node.js + SQLite）自定义域名短链接与路由跳转系统（防篡改安全增强版）
+ * 独立部署版（Docker / Node.js + SQLite）自定义域名短链接与路由跳转系统（高可用自动故障切换 + 防篡改安全版）
  *
- * 核心安全与防篡改机制：
- * 1. 强密码策略：拒绝空密码、少于 8 位密码及常见弱口令，不合规时自动锁定后台 (503)
- * 2. 全局串行防爆破队列 + IP 锁定：登录校验全局串行排队，防代理池并发撞库及 Docker 网桥伪造 IP 绕过
- * 3. 内置标准 TOTP 两步验证 (2FA)：支持绑定手机动态口令并具备时间步长防重放，即使密码泄露也无法登录后台
- * 4. 服务端有状态会话：支持同名多 Cookie 容错解析、退出即销毁、一键踢出所有已登录设备
- * 5. 单条链接防篡改锁 (locked)：加锁后的核心链接禁止修改、停用、删除或被批量导入覆盖
- * 6. 全量安全审计日志 (audit_logs)：完整记录每次登录成败 IP 及每次链接修改前后的新旧目标地址
- * 7. 可选后台 IP 白名单 (ADMIN_IP_ALLOWLIST) 与自定义隐蔽后台路径 (ADMIN_PATH)
+ * 核心能力：
+ * 1. 多候选备用链接自动巡检与故障转移：每条路径可配置多个备用目标链接，后台定时并发巡检（不下载大文件流），
+ *    一旦当前主链接失效（如连接重置 ECONNRESET、DNS 失效、超时、HTTP 4xx/5xx），自动无缝切换至下一个正常备用链接
+ * 2. 乐观并发控制：异步网络探测回写采用 updated_at 乐观锁，绝不覆盖管理员并发编辑的数据
+ * 3. 防篡改安全体系：强密码策略、全局串行防爆破队列 + IP 锁定、内置 RFC 6238 TOTP 两步验证 (2FA)、
+ *    单条链接防篡改锁、全量审计日志（含自动切换记录）与可选后台 IP 白名单
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
+import dns from 'node:dns/promises';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
-const MAX_JSON_BODY_BYTES = 1024 * 1024; // 批量导入等管理接口最大 1 MB
-const MAX_LOGIN_BODY_BYTES = 4 * 1024;   // 登录接口最大 4 KB
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 会话有效期 24 小时
+const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MB
+const MAX_LOGIN_BODY_BYTES = 4 * 1024;   // 4 KB
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 小时
 const MAX_ACTIVE_SESSIONS = 20;
 const MAX_RATE_LIMIT_ENTRIES = 5000;
 const MAX_AUDIT_LOGS = 500;
+const MAX_CANDIDATE_URLS = 30;
+const DEFAULT_PATROL_INTERVAL_SEC = 180; // 默认每 3 分钟自动巡检一次
+const DEFAULT_PROBE_TIMEOUT_MS = 6000;   // 单次探测超时 6 秒
+const PROBE_CONCURRENCY = 5;
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 const WEAK_PASSWORD_BLOCKLIST = new Set([
@@ -68,6 +72,33 @@ function normalizeIp(ip) {
   return raw;
 }
 
+function isPrivateOrReservedIp(ip) {
+  const clean = normalizeIp(ip).toLowerCase();
+  if (!clean) return true;
+  if (
+    clean === 'localhost' ||
+    clean === '0.0.0.0' ||
+    clean === '::1' ||
+    clean === '::' ||
+    clean.startsWith('127.') ||
+    clean.startsWith('10.') ||
+    clean.startsWith('192.168.') ||
+    clean.startsWith('169.254.') ||
+    clean.startsWith('100.64.') ||
+    clean.startsWith('fc') ||
+    clean.startsWith('fd') ||
+    clean.startsWith('fe80:')
+  ) {
+    return true;
+  }
+  const m172 = clean.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
 function isTrustedProxyIp(ip) {
   const clean = normalizeIp(ip).toLowerCase();
   if (!clean) return false;
@@ -92,7 +123,7 @@ function scryptAsync(password, salt) {
 }
 
 // ============================================================================
-// RFC 4648 Base32 & RFC 6238 TOTP 双因素动态口令工具函数（零外部依赖）
+// RFC 4648 Base32 & RFC 6238 TOTP 双因素动态口令
 // ============================================================================
 
 export function generateTotpSecret(byteLength = 20) {
@@ -166,7 +197,6 @@ export function verifyTotpToken(secretBase32, rawCode, nowMs = Date.now(), lastU
   if (keyCheck.length < 10) return { valid: false };
 
   const currentStep = Math.floor(nowMs / 1000 / 30);
-  // 允许前后各 1 个时间步长（±30秒）容忍手机时钟轻微偏差
   for (const offset of [0, -1, 1]) {
     const step = currentStep + offset;
     const expected = computeTotpCode(secretBase32, step);
@@ -191,6 +221,156 @@ function sanitizeIsoDate(val, fallback) {
   if (Number.isNaN(ms)) return fallback;
   return new Date(ms).toISOString();
 }
+
+// ============================================================================
+// 目标链接存活探测器（支持防 SSRF、大文件流零下载截断、多级跳转追踪与失败防抖重试）
+// ============================================================================
+
+async function assertPublicTargetHost(hostname, allowPrivate) {
+  if (allowPrivate) return;
+  const cleanHost = String(hostname || '')
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase();
+  if (!cleanHost || cleanHost === 'localhost' || cleanHost.endsWith('.localhost') || cleanHost.endsWith('.internal')) {
+    throw new Error('禁止探测本地或内网保留主机');
+  }
+  if (net.isIP(cleanHost)) {
+    if (isPrivateOrReservedIp(cleanHost)) {
+      throw new Error('禁止探测内网或云元数据保留 IP');
+    }
+    return;
+  }
+  const records = await dns.lookup(cleanHost, { all: true });
+  if (!records || records.length === 0) {
+    const err = new Error('DNS 解析无记录');
+    err.code = 'ENOTFOUND';
+    throw err;
+  }
+  for (const rec of records) {
+    if (isPrivateOrReservedIp(rec.address)) {
+      throw new Error('目标域名解析指向内网保留 IP，已拦截探测');
+    }
+  }
+}
+
+async function singleProbeAttempt(rawUrl, { timeoutMs, allowPrivate, parentSignal }) {
+  const startAt = Date.now();
+  let currentUrl = rawUrl;
+  const maxHops = 4;
+
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      // 若上游跳转到自定义 App 唤起协议（如 itms-services://、weixin://），说明上游入口本身正常响应了跳转
+      return {
+        healthy: true,
+        statusText: `跳转应用协议 (${parsed.protocol.replace(':', '')})`,
+        latencyMs: Date.now() - startAt,
+      };
+    }
+
+    await assertPublicTargetHost(parsed.hostname, allowPrivate);
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = parentSignal ? AbortSignal.any([parentSignal, timeoutSignal]) : timeoutSignal;
+
+    const res = await fetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+    });
+
+    // 立即取消响应体流，绝不下载几十 MB 的安装包文件，节省全部带宽与内存
+    if (res.body) {
+      res.body.cancel().catch(() => {});
+    }
+
+    const code = res.status;
+    if (code >= 300 && code < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) {
+        return { healthy: true, statusText: `HTTP ${code}`, latencyMs: Date.now() - startAt };
+      }
+      let nextUrl;
+      try {
+        nextUrl = new URL(loc, currentUrl).toString();
+      } catch {
+        return { healthy: false, statusText: `HTTP ${code} (跳转地址格式异常)`, latencyMs: Date.now() - startAt };
+      }
+      if (hop === maxHops) {
+        return { healthy: true, statusText: `HTTP ${code}`, latencyMs: Date.now() - startAt };
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    const latencyMs = Date.now() - startAt;
+    if (code >= 200 && code < 400) {
+      return { healthy: true, statusText: `HTTP ${code} (${latencyMs}ms)`, latencyMs };
+    }
+    return { healthy: false, statusText: `HTTP ${code} 异常`, latencyMs };
+  }
+
+  return { healthy: true, statusText: 'HTTP 302', latencyMs: Date.now() - startAt };
+}
+
+function summarizeProbeError(err) {
+  const code = (err && (err.code || (err.cause && err.cause.code))) || '';
+  const name = (err && err.name) || '';
+  if (name === 'TimeoutError' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+    return '连接超时';
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return '域名无法解析 (DNS失效)';
+  }
+  if (code === 'ECONNRESET') {
+    return '连接被重置 (ECONNRESET/阻断)';
+  }
+  if (code === 'ECONNREFUSED') {
+    return '目标拒绝连接';
+  }
+  if (code.startsWith('CERT_') || code.startsWith('ERR_TLS_') || String(err && err.message).includes('certificate')) {
+    return 'SSL 证书失效或过期';
+  }
+  return code || String((err && err.message) || '网络不可达').slice(0, 48);
+}
+
+export async function probeUrlHealth(
+  rawUrl,
+  { timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, allowPrivate = false, retryDelayMs = 600, parentSignal } = {}
+) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const result = await singleProbeAttempt(rawUrl, { timeoutMs, allowPrivate, parentSignal });
+      if (result.healthy || attempt === 1) {
+        return result;
+      }
+    } catch (err) {
+      if (parentSignal && parentSignal.aborted) throw err;
+      if (attempt === 1) {
+        return {
+          healthy: false,
+          statusText: summarizeProbeError(err),
+          latencyMs: null,
+        };
+      }
+    }
+    // 首次探测失败时短暂等待后复核一次，消除偶发网络抖动误判
+    if (retryDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, retryDelayMs));
+    }
+  }
+  return { healthy: false, statusText: '探测失败', latencyMs: null };
+}
+
+// ============================================================================
+// 应用主工厂函数
+// ============================================================================
 
 export function createApp(options = {}) {
   const dbPath = options.dbPath || process.env.DB_PATH || './data/links.db';
@@ -226,6 +406,10 @@ export function createApp(options = {}) {
     options.globalThrottleDelayMs !== undefined ? Number(options.globalThrottleDelayMs) : 600;
   const trustProxy = options.trustProxy !== undefined ? Boolean(options.trustProxy) : true;
 
+  const probeTimeoutMs = Number(options.probeTimeoutMs) || DEFAULT_PROBE_TIMEOUT_MS;
+  const probeRetryDelayMs = options.probeRetryDelayMs !== undefined ? Number(options.probeRetryDelayMs) : 600;
+  const allowPrivateHealthCheck = Boolean(options.allowPrivateHealthCheck);
+
   const pwSalt = crypto.randomBytes(16);
   const expectedPwHash = passwordConfigured
     ? crypto.scryptSync(rawPassword, pwSalt, 32, { N: 16384, r: 8, p: 1 })
@@ -247,6 +431,7 @@ export function createApp(options = {}) {
     CREATE TABLE IF NOT EXISTS links (
       slug TEXT PRIMARY KEY,
       url TEXT NOT NULL,
+      targets_json TEXT NOT NULL DEFAULT '[]',
       status_code INTEGER NOT NULL DEFAULT 302,
       clicks INTEGER NOT NULL DEFAULT 0,
       note TEXT NOT NULL DEFAULT '',
@@ -286,10 +471,13 @@ export function createApp(options = {}) {
     CREATE INDEX IF NOT EXISTS idx_audit_logs_id ON audit_logs(id DESC);
   `);
 
-  // 平滑迁移旧版数据库表结构（自动补齐新增列，确保老用户升级绝不报错或丢数据）
+  // 平滑迁移旧版数据库表结构
   const linkColumns = db.prepare('PRAGMA table_info(links)').all();
   if (!linkColumns.some((col) => col.name === 'locked')) {
     db.exec('ALTER TABLE links ADD COLUMN locked INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!linkColumns.some((col) => col.name === 'targets_json')) {
+    db.exec("ALTER TABLE links ADD COLUMN targets_json TEXT NOT NULL DEFAULT '[]';");
   }
   const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all();
   if (!sessionColumns.some((col) => col.name === 'ip')) {
@@ -301,31 +489,41 @@ export function createApp(options = {}) {
 
   const stmts = {
     getBySlug: db.prepare(
-      'SELECT slug, url, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links WHERE slug = ?'
+      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links WHERE slug = ?'
     ),
     recordClick: db.prepare(
       'UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE slug = ?'
     ),
     listAll: db.prepare(
-      'SELECT slug, url, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
+      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
+    ),
+    listEnabled: db.prepare(
+      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
     ),
     insert: db.prepare(`
-      INSERT INTO links (slug, url, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     updateSameSlug: db.prepare(`
       UPDATE links
-      SET url = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, updated_at = ?, last_accessed_at = ?
+      SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, updated_at = ?, last_accessed_at = ?
       WHERE slug = ?
+    `),
+    // 乐观锁回写探测状态：仅当 updated_at 未变时才更新，绝不覆盖管理员在探测期间做出的手工修改
+    updateHealthOptimistic: db.prepare(`
+      UPDATE links
+      SET url = ?, targets_json = ?
+      WHERE slug = ? AND updated_at = ?
     `),
     toggleEnabled: db.prepare('UPDATE links SET enabled = ?, updated_at = ? WHERE slug = ?'),
     toggleLocked: db.prepare('UPDATE links SET locked = ?, updated_at = ? WHERE slug = ?'),
     remove: db.prepare('DELETE FROM links WHERE slug = ?'),
     upsertImport: db.prepare(`
-      INSERT INTO links (slug, url, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(slug) DO UPDATE SET
         url = excluded.url,
+        targets_json = excluded.targets_json,
         status_code = excluded.status_code,
         clicks = MAX(links.clicks, excluded.clicks),
         note = excluded.note,
@@ -387,7 +585,7 @@ export function createApp(options = {}) {
 
   function writeAudit(action, target, detail, ctx) {
     try {
-      const ip = ctx ? String(ctx.clientIp || '').slice(0, 64) : '';
+      const ip = ctx ? String(ctx.clientIp || '').slice(0, 64) : 'system';
       const ua = ctx ? String(ctx.userAgent || '').slice(0, 160) : '';
       stmts.insertAudit.run(
         String(action),
@@ -403,6 +601,226 @@ export function createApp(options = {}) {
     }
   }
 
+  function parseTargetsFromRow(rowUrl, rawTargetsJson) {
+    let parsed = [];
+    if (rawTargetsJson && rawTargetsJson !== '[]') {
+      try {
+        const arr = JSON.parse(rawTargetsJson);
+        if (Array.isArray(arr)) {
+          parsed = arr
+            .filter((t) => t && typeof t.url === 'string' && t.url.trim())
+            .map((t) => ({
+              url: String(t.url),
+              healthy: t.healthy === false ? false : t.healthy === true ? true : null,
+              last_status: t.last_status ? String(t.last_status) : '待检测',
+              last_checked_at: t.last_checked_at ? String(t.last_checked_at) : null,
+              latency_ms: typeof t.latency_ms === 'number' ? t.latency_ms : null,
+            }));
+        }
+      } catch {}
+    }
+    if (parsed.length === 0 && rowUrl) {
+      parsed = [
+        {
+          url: String(rowUrl),
+          healthy: null,
+          last_status: '待检测',
+          last_checked_at: null,
+          latency_ms: null,
+        },
+      ];
+    }
+    return parsed;
+  }
+
+  function normalizeRow(row) {
+    if (!row) return null;
+    const url = String(row.url);
+    const targets = parseTargetsFromRow(url, row.targets_json);
+    const activeIndex = Math.max(
+      0,
+      targets.findIndex((t) => t.url === url)
+    );
+    return {
+      slug: String(row.slug),
+      url,
+      targets,
+      active_index: activeIndex,
+      status_code: Number(row.status_code) === 301 ? 301 : 302,
+      clicks: Number(row.clicks) || 0,
+      note: row.note ? String(row.note) : '',
+      enabled: Number(row.enabled) === 0 ? 0 : 1,
+      locked: Number(row.locked) === 1 ? 1 : 0,
+      created_at: String(row.created_at || ''),
+      updated_at: String(row.updated_at || ''),
+      last_accessed_at: row.last_accessed_at ? String(row.last_accessed_at) : null,
+    };
+  }
+
+  // ==========================================================================
+  // 后台自动巡检与主备故障无缝切换引擎
+  // ==========================================================================
+
+  let isClosed = false;
+  const shutdownAbort = new AbortController();
+  let activePatrolPromise = null;
+  let lastPatrolAt = null;
+  let patrolTimer = null;
+
+  function getConfiguredPatrolIntervalSec() {
+    const saved = stmts.getSetting.get('patrol_interval_sec');
+    if (saved && saved.value !== undefined) {
+      const n = Number(saved.value);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+    if (options.healthCheckIntervalSec !== undefined) {
+      return Math.max(0, Number(options.healthCheckIntervalSec) || 0);
+    }
+    if (process.env.HEALTH_CHECK_INTERVAL_SEC !== undefined) {
+      return Math.max(0, Number(process.env.HEALTH_CHECK_INTERVAL_SEC) || 0);
+    }
+    return DEFAULT_PATROL_INTERVAL_SEC;
+  }
+
+  function schedulePatrolTimer() {
+    if (patrolTimer) {
+      clearInterval(patrolTimer);
+      patrolTimer = null;
+    }
+    if (isClosed) return;
+    const intervalSec = getConfiguredPatrolIntervalSec();
+    if (intervalSec >= 10) {
+      patrolTimer = setInterval(() => {
+        runHealthPatrol().catch((err) => {
+          if (!isClosed) console.error('Scheduled patrol error:', err);
+        });
+      }, intervalSec * 1000);
+      if (typeof patrolTimer.unref === 'function') {
+        patrolTimer.unref();
+      }
+    }
+  }
+
+  async function runHealthPatrol({ targetSlug = null } = {}) {
+    if (isClosed) return { checkedRoutes: 0, switchedRoutes: 0, unhealthyRoutes: 0 };
+    if (!targetSlug && activePatrolPromise) {
+      return activePatrolPromise;
+    }
+
+    const job = (async () => {
+      const rows = targetSlug
+        ? [stmts.getBySlug.get(targetSlug)].filter(Boolean)
+        : stmts.listEnabled.all();
+      const items = rows.map(normalizeRow).filter(Boolean);
+      if (items.length === 0) {
+        if (!targetSlug) lastPatrolAt = new Date().toISOString();
+        return { checkedRoutes: 0, switchedRoutes: 0, unhealthyRoutes: 0 };
+      }
+
+      // 收集本轮所有唯一的目标 URL 去重并发探测（若多条路由共用同一个备用链接，只探测 1 次）
+      const uniqueUrls = [];
+      const probeResults = new Map();
+      for (const item of items) {
+        for (const t of item.targets) {
+          if (!probeResults.has(t.url)) {
+            probeResults.set(t.url, null);
+            uniqueUrls.push(t.url);
+          }
+        }
+      }
+
+      let cursor = 0;
+      const workerCount = Math.min(PROBE_CONCURRENCY, uniqueUrls.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (!isClosed) {
+          const idx = cursor++;
+          if (idx >= uniqueUrls.length) break;
+          const u = uniqueUrls[idx];
+          const res = await probeUrlHealth(u, {
+            timeoutMs: probeTimeoutMs,
+            allowPrivate: allowPrivateHealthCheck,
+            retryDelayMs: probeRetryDelayMs,
+            parentSignal: shutdownAbort.signal,
+          });
+          probeResults.set(u, {
+            ...res,
+            checkedAt: new Date().toISOString(),
+          });
+        }
+      });
+
+      await Promise.all(workers);
+      if (isClosed) return { checkedRoutes: 0, switchedRoutes: 0, unhealthyRoutes: 0 };
+
+      let switchedRoutes = 0;
+      let unhealthyRoutes = 0;
+
+      for (const item of items) {
+        if (isClosed) break;
+        const nextTargets = item.targets.map((t) => {
+          const probed = probeResults.get(t.url);
+          if (!probed) return t;
+          return {
+            url: t.url,
+            healthy: probed.healthy,
+            last_status: probed.statusText,
+            last_checked_at: probed.checkedAt,
+            latency_ms: probed.latencyMs,
+          };
+        });
+
+        // 按从上到下优先级选取第 1 个正常存活的链接
+        const firstHealthyIdx = nextTargets.findIndex((t) => t.healthy === true);
+        let nextActiveUrl = item.url;
+
+        if (firstHealthyIdx !== -1) {
+          nextActiveUrl = nextTargets[firstHealthyIdx].url;
+        } else {
+          // 全部候选链接均异常：记为失效告警路由，保留当前 url 不清空
+          unhealthyRoutes += 1;
+        }
+
+        const writeInfo = stmts.updateHealthOptimistic.run(
+          nextActiveUrl,
+          JSON.stringify(nextTargets),
+          item.slug,
+          item.updated_at
+        );
+
+        if (Number(writeInfo.changes) > 0 && nextActiveUrl !== item.url) {
+          switchedRoutes += 1;
+          const prevTargetObj = nextTargets.find((t) => t.url === item.url);
+          const failReason = prevTargetObj ? prevTargetObj.last_status : '链接失效';
+          writeAudit(
+            'AUTO_FAILOVER',
+            item.slug,
+            `原链接失效 (${failReason})，已自动切换至备用 #${firstHealthyIdx + 1}: ${nextActiveUrl}`,
+            null
+          );
+        }
+      }
+
+      if (!targetSlug) {
+        lastPatrolAt = new Date().toISOString();
+      }
+      return {
+        checkedRoutes: items.length,
+        switchedRoutes,
+        unhealthyRoutes,
+      };
+    })();
+
+    if (!targetSlug) {
+      activePatrolPromise = job.finally(() => {
+        activePatrolPromise = null;
+      });
+      return activePatrolPromise;
+    }
+    return job;
+  }
+
+  schedulePatrolTimer();
+
   function getActiveTotpSecret() {
     if (envTotpSecret) return { secret: envTotpSecret, source: 'env' };
     const row = stmts.getSetting.get('totp_secret');
@@ -416,7 +834,7 @@ export function createApp(options = {}) {
   }
 
   // ==========================================================================
-  // 双层登录防爆破机制：单 IP 锁定 + 全局串行队列防海量代理撞库
+  // 登录防爆破限流器
   // ==========================================================================
 
   const loginRateMap = new Map();
@@ -441,7 +859,6 @@ export function createApp(options = {}) {
 
   function pruneRateMap(now) {
     if (loginRateMap.size <= MAX_RATE_LIMIT_ENTRIES) return;
-    // 优先清理已过期且未处于封禁期的记录，绝不误删仍在封禁中的恶意 IP
     for (const [k, v] of loginRateMap.entries()) {
       if (v.lockedUntil <= now && now - v.firstAt > loginLockoutMs) {
         loginRateMap.delete(k);
@@ -498,24 +915,8 @@ export function createApp(options = {}) {
     loginRateMap.delete(ip);
   }
 
-  function normalizeRow(row) {
-    if (!row) return null;
-    return {
-      slug: String(row.slug),
-      url: String(row.url),
-      status_code: Number(row.status_code) === 301 ? 301 : 302,
-      clicks: Number(row.clicks) || 0,
-      note: row.note ? String(row.note) : '',
-      enabled: Number(row.enabled) === 0 ? 0 : 1,
-      locked: Number(row.locked) === 1 ? 1 : 0,
-      created_at: String(row.created_at || ''),
-      updated_at: String(row.updated_at || ''),
-      last_accessed_at: row.last_accessed_at ? String(row.last_accessed_at) : null,
-    };
-  }
-
   // ==========================================================================
-  // 安全鉴权与多 Cookie 兼容会话解析
+  // 密码与会话校验
   // ==========================================================================
 
   async function verifyPassword(input) {
@@ -617,7 +1018,6 @@ export function createApp(options = {}) {
     if (clean.length > 200) {
       return { ok: false, error: '自定义路径长度不能超过 200 个字符' };
     }
-    // 禁止包含空白、?、#、% 及控制字符，避免解码后二次编辑失败或产生歧义
     if (/[\s?#%\x00-\x1f\x7f\\]/.test(clean)) {
       return { ok: false, error: '自定义路径不能包含空格、问号(?)、井号(#)、百分号(%)或反斜杠(\\)' };
     }
@@ -656,14 +1056,13 @@ export function createApp(options = {}) {
     try {
       parsed = new URL(trimmed);
     } catch {
-      return { ok: false, error: '请输入合法的完整网址（需以 https:// 或 http:// 开头）' };
+      return { ok: false, error: `网址格式不合法（需以 https:// 或 http:// 开头）: ${trimmed.slice(0, 60)}` };
     }
 
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, error: '仅支持 http:// 或 https:// 协议的目标网址' };
     }
 
-    // 同时比对 host（忽略 http/https 协议差异），防止经过 Nginx 强制 HTTPS 后产生跨协议死循环跳转
     if (ctx && ctx.host) {
       const reqHostname = ctx.parsedUrl.hostname.toLowerCase();
       const targetHostname = parsed.hostname.toLowerCase();
@@ -685,6 +1084,79 @@ export function createApp(options = {}) {
     }
 
     return { ok: true, url: parsed.toString() };
+  }
+
+  /**
+   * 解析并校验单条或多条候选目标链接（支持 body.urls 数组、body.targets 数组，或 body.url 多行文本）
+   */
+  function parseAndValidateCandidateTargets(body, ctx, slug, previousTargets = []) {
+    let rawLines = [];
+    if (Array.isArray(body.urls) && body.urls.length > 0) {
+      rawLines = body.urls.map((u) => String(u || ''));
+    } else if (Array.isArray(body.targets) && body.targets.length > 0) {
+      rawLines = body.targets.map((t) => (typeof t === 'string' ? t : String((t && t.url) || '')));
+    } else if (typeof body.url === 'string') {
+      rawLines = body.url.split(/\r?\n/);
+    }
+
+    const cleanedLines = rawLines.map((line) => stripInvisibleChars(line)).filter(Boolean);
+    if (cleanedLines.length === 0) {
+      return { ok: false, error: '请至少填写 1 个目标跳转网址' };
+    }
+    if (cleanedLines.length > MAX_CANDIDATE_URLS) {
+      return { ok: false, error: `单条路径最多支持配置 ${MAX_CANDIDATE_URLS} 个候选备用网址` };
+    }
+
+    const prevMap = new Map();
+    for (const pt of previousTargets) {
+      if (pt && pt.url) prevMap.set(pt.url, pt);
+    }
+
+    const seen = new Set();
+    const targets = [];
+    for (let i = 0; i < cleanedLines.length; i++) {
+      let candidate = cleanedLines[i];
+      const lower = candidate.toLowerCase();
+      const hasScheme =
+        lower.includes('://') ||
+        lower.startsWith('javascript:') ||
+        lower.startsWith('data:') ||
+        lower.startsWith('mailto:') ||
+        lower.startsWith('vbscript:');
+      if (!hasScheme && candidate.includes('.')) {
+        candidate = 'https://' + candidate;
+      }
+
+      const check = validateTargetUrl(candidate, ctx, slug);
+      if (!check.ok) {
+        const prefix = cleanedLines.length > 1 ? `第 ${i + 1} 行` : '';
+        return { ok: false, error: prefix + check.error };
+      }
+
+      if (seen.has(check.url)) continue;
+      seen.add(check.url);
+
+      const prev = prevMap.get(check.url);
+      targets.push(
+        prev
+          ? { ...prev, url: check.url }
+          : {
+              url: check.url,
+              healthy: null,
+              last_status: '待检测',
+              last_checked_at: null,
+              latency_ms: null,
+            }
+      );
+    }
+
+    // 选择排在最前面的未确认失效链接作为初始生效链接
+    const preferred = targets.find((t) => t.healthy !== false) || targets[0];
+    return {
+      ok: true,
+      activeUrl: preferred.url,
+      targets,
+    };
   }
 
   function getRequestContext(req) {
@@ -793,7 +1265,6 @@ export function createApp(options = {}) {
     const method = (req.method || 'GET').toUpperCase();
     const activeTotp = getActiveTotpSecret();
 
-    // 1. 会话与安全配置状态检查
     if (subPath === '/session' && method === 'GET') {
       return sendJson(res, 200, {
         configured: passwordConfigured,
@@ -802,7 +1273,6 @@ export function createApp(options = {}) {
       });
     }
 
-    // 2. 防跨站请求伪造 (CSRF)：校验自定义头 + Origin 同源校验
     if (method !== 'GET' && method !== 'HEAD') {
       if (req.headers['x-requested-with'] !== 'ShortLinkAdmin') {
         return sendJson(res, 403, { error: '非法请求来源 (CSRF 校验未通过)' });
@@ -821,7 +1291,7 @@ export function createApp(options = {}) {
     }
 
     try {
-      // 3. 登录接口（串行互斥防并发撞库 + IP 锁定 + 可选 TOTP 两步验证）
+      // 登录接口
       if (subPath === '/login' && method === 'POST') {
         const rateCheck = checkLoginRateLimit(ctx.clientIp);
         if (!rateCheck.allowed) {
@@ -846,7 +1316,6 @@ export function createApp(options = {}) {
             );
           }
 
-          // 若全网近期存在多次连续失败尝试，强制施加全局节流延迟，彻底瓦解代理池/伪造 IP 撞库
           if (globalConsecutiveFailures >= 5 && globalThrottleDelayMs > 0) {
             await new Promise((r) => setTimeout(r, globalThrottleDelayMs));
           }
@@ -865,7 +1334,6 @@ export function createApp(options = {}) {
             return sendJson(res, remaining > 0 ? 401 : 429, { error: msg });
           }
 
-          // 校验 TOTP 两步动态验证码（若已开启）
           const currentTotp = getActiveTotpSecret();
           if (currentTotp) {
             const totpCode = String(body.totp_code || '').trim();
@@ -902,36 +1370,46 @@ export function createApp(options = {}) {
         });
       }
 
-      // 4. 退出当前设备会话
       if (subPath === '/logout' && method === 'POST') {
         destroySessionCookie(req.headers.cookie);
         writeAudit('LOGOUT', 'admin', '主动退出登录', ctx);
         return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookies(ctx.isHttps) });
       }
 
-      // 以下接口均需已登录的有效会话
       if (!verifySessionCookie(req.headers.cookie)) {
         return sendJson(res, 401, { error: '登录已过期或未授权，请重新登录' });
       }
 
-      // 5. 一键踢出所有已登录设备会话
       if (subPath === '/logout-all' && method === 'POST') {
         stmts.deleteAllSessions.run();
         writeAudit('LOGOUT_ALL', 'admin', '强制注销所有已登录设备会话', ctx);
         return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookies(ctx.isHttps) });
       }
 
-      // 6. 查询全部短链接 + 简要安全态势
+      // 查询全部短链接 + 健康巡检与安全态势汇总
       if (subPath === '/links' && method === 'GET') {
         const links = stmts.listAll.all().map(normalizeRow);
         let totalClicks = 0;
         let activeCount = 0;
         let lockedCount = 0;
+        let failoverActiveCount = 0;
+        let deadRouteCount = 0;
+
         for (const item of links) {
           totalClicks += item.clicks;
-          if (item.enabled) activeCount += 1;
+          if (item.enabled) {
+            activeCount += 1;
+            const anyChecked = item.targets.some((t) => t.healthy !== null);
+            const allDead = anyChecked && item.targets.every((t) => t.healthy === false);
+            if (allDead) {
+              deadRouteCount += 1;
+            } else if (item.active_index > 0) {
+              failoverActiveCount += 1;
+            }
+          }
           if (item.locked) lockedCount += 1;
         }
+
         const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
         const failedRow = stmts.countRecentFailedLogins.get(since24h);
         const sessRow = stmts.countActiveSessions.get(Date.now(), pwFingerprint);
@@ -943,6 +1421,13 @@ export function createApp(options = {}) {
             activeLinks: activeCount,
             lockedLinks: lockedCount,
             totalClicks,
+            failoverActiveCount,
+            deadRouteCount,
+          },
+          patrol: {
+            intervalSec: getConfiguredPatrolIntervalSec(),
+            lastPatrolAt,
+            running: Boolean(activePatrolPromise),
           },
           security: {
             totpEnabled: Boolean(activeTotp),
@@ -954,7 +1439,39 @@ export function createApp(options = {}) {
         });
       }
 
-      // 7. 安全中心：获取操作审计日志
+      // 手动立即触发全量或单条健康巡检
+      if (subPath === '/health-check' && method === 'POST') {
+        const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
+        let targetSlug = null;
+        if (body && body.slug) {
+          const sc = normalizeAndValidateSlug(String(body.slug));
+          if (!sc.ok) return sendJson(res, 400, { error: sc.error });
+          targetSlug = sc.slug;
+        }
+        const summary = await runHealthPatrol({ targetSlug });
+        return sendJson(res, 200, { ok: true, ...summary });
+      }
+
+      // 修改自动巡检周期设置（0 为关闭，或 60 / 180 / 300 / 600 秒）
+      if (subPath === '/health-check/config' && method === 'PUT') {
+        const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
+        const sec = Number(body.interval_sec);
+        if (!Number.isFinite(sec) || (sec !== 0 && (sec < 30 || sec > 86400))) {
+          return sendJson(res, 400, { error: '巡检间隔需为 0（关闭）或 30～86400 秒之间' });
+        }
+        const normalizedSec = Math.floor(sec);
+        stmts.setSetting.run('patrol_interval_sec', String(normalizedSec));
+        schedulePatrolTimer();
+        writeAudit(
+          'PATROL_CONFIG',
+          'health',
+          normalizedSec === 0 ? '已关闭后台自动巡检' : `已设置自动巡检间隔为 ${normalizedSec} 秒`,
+          ctx
+        );
+        return sendJson(res, 200, { ok: true, intervalSec: normalizedSec });
+      }
+
+      // 安全中心：获取操作审计日志
       if (subPath === '/security/logs' && method === 'GET') {
         const logs = stmts.listAudits.all(100);
         const currentTotp = getActiveTotpSecret();
@@ -966,7 +1483,7 @@ export function createApp(options = {}) {
         });
       }
 
-      // 8. 安全中心：生成待绑定的 2FA 密钥
+      // 安全中心：2FA 配置
       if (subPath === '/security/totp/setup' && method === 'POST') {
         if (activeTotp) {
           return sendJson(res, 400, { error: '当前已启用两步验证 (2FA)，如需更换请先关闭原两步验证' });
@@ -979,7 +1496,6 @@ export function createApp(options = {}) {
         return sendJson(res, 200, { secret, otpauthUrl });
       }
 
-      // 9. 安全中心：验证管理密码与动态码，正式启用 2FA
       if (subPath === '/security/totp/enable' && method === 'POST') {
         if (activeTotp) {
           return sendJson(res, 400, { error: '两步验证已处于启用状态' });
@@ -1003,7 +1519,6 @@ export function createApp(options = {}) {
         return sendJson(res, 200, { ok: true });
       }
 
-      // 10. 安全中心：关闭 2FA（必须同时验证后台密码 + 当前 6 位动态验证码）
       if (subPath === '/security/totp/disable' && method === 'POST') {
         if (!activeTotp) {
           return sendJson(res, 400, { error: '当前未开启两步验证' });
@@ -1025,14 +1540,14 @@ export function createApp(options = {}) {
         return sendJson(res, 200, { ok: true });
       }
 
-      // 11. 新建短链接
+      // 新建短链接（支持单条或多候选备用链接列表）
       if (subPath === '/links' && method === 'POST') {
         const body = await readJsonBody(req);
         const slugCheck = normalizeAndValidateSlug(body.slug);
         if (!slugCheck.ok) return sendJson(res, 400, { error: slugCheck.error });
 
-        const urlCheck = validateTargetUrl(body.url, ctx, slugCheck.slug);
-        if (!urlCheck.ok) return sendJson(res, 400, { error: urlCheck.error });
+        const targetsCheck = parseAndValidateCandidateTargets(body, ctx, slugCheck.slug, []);
+        if (!targetsCheck.ok) return sendJson(res, 400, { error: targetsCheck.error });
 
         const existing = normalizeRow(stmts.getBySlug.get(slugCheck.slug));
         if (existing) {
@@ -1042,37 +1557,45 @@ export function createApp(options = {}) {
         }
 
         const now = new Date().toISOString();
-        const item = {
-          slug: slugCheck.slug,
-          url: urlCheck.url,
-          status_code: Number(body.status_code) === 301 ? 301 : 302,
-          clicks: 0,
-          note: stripInvisibleChars(body.note || '').slice(0, 200),
-          enabled: body.enabled === false || body.enabled === 0 ? 0 : 1,
-          locked: body.locked ? 1 : 0,
-          created_at: now,
-          updated_at: now,
-          last_accessed_at: null,
-        };
+        const targetsJson = JSON.stringify(targetsCheck.targets);
+        const statusCode = Number(body.status_code) === 301 ? 301 : 302;
+        const note = stripInvisibleChars(body.note || '').slice(0, 200);
+        const enabled = body.enabled === false || body.enabled === 0 ? 0 : 1;
+        const locked = body.locked ? 1 : 0;
 
         stmts.insert.run(
-          item.slug,
-          item.url,
-          item.status_code,
-          item.clicks,
-          item.note,
-          item.enabled,
-          item.locked,
-          item.created_at,
-          item.updated_at,
-          item.last_accessed_at
+          slugCheck.slug,
+          targetsCheck.activeUrl,
+          targetsJson,
+          statusCode,
+          0,
+          note,
+          enabled,
+          locked,
+          now,
+          now,
+          null
         );
 
-        writeAudit('LINK_CREATE', item.slug, `目标: ${item.url} (${item.status_code})`, ctx);
-        return sendJson(res, 201, { link: item });
+        const created = normalizeRow(stmts.getBySlug.get(slugCheck.slug));
+        writeAudit(
+          'LINK_CREATE',
+          created.slug,
+          `目标: ${created.url} (共 ${created.targets.length} 个候选链接, ${created.status_code})`,
+          ctx
+        );
+
+        // 若配置了多个备用链接且开启了自动巡检，保存后立即在后台异步触发一次探测（秒级剔除已失效的首链接）
+        if (created.enabled && created.targets.length > 1 && getConfiguredPatrolIntervalSec() > 0) {
+          setImmediate(() => {
+            runHealthPatrol({ targetSlug: created.slug }).catch(() => {});
+          });
+        }
+
+        return sendJson(res, 201, { link: created });
       }
 
-      // 12. 更新短链接（受防篡改锁保护 + 记录新旧 URL 对比日志）
+      // 更新短链接
       if (subPath === '/links' && method === 'PUT') {
         const body = await readJsonBody(req);
         const rawOldSlug = stripInvisibleChars(body.old_slug ?? body.slug);
@@ -1090,8 +1613,8 @@ export function createApp(options = {}) {
         const newCheck = normalizeAndValidateSlug(body.slug);
         if (!newCheck.ok) return sendJson(res, 400, { error: newCheck.error });
 
-        const urlCheck = validateTargetUrl(body.url, ctx, newCheck.slug);
-        if (!urlCheck.ok) return sendJson(res, 400, { error: urlCheck.error });
+        const targetsCheck = parseAndValidateCandidateTargets(body, ctx, newCheck.slug, existing.targets);
+        if (!targetsCheck.ok) return sendJson(res, 400, { error: targetsCheck.error });
 
         const now = new Date().toISOString();
         const resetClicks = Boolean(body.reset_clicks);
@@ -1106,6 +1629,7 @@ export function createApp(options = {}) {
               : 1;
         const nextLocked = body.locked === undefined ? existing.locked : body.locked ? 1 : 0;
         const nextNote = stripInvisibleChars(body.note || '').slice(0, 200);
+        const targetsJson = JSON.stringify(targetsCheck.targets);
 
         if (newCheck.slug !== existing.slug) {
           const conflict = normalizeRow(stmts.getBySlug.get(newCheck.slug));
@@ -1118,7 +1642,8 @@ export function createApp(options = {}) {
           try {
             stmts.insert.run(
               newCheck.slug,
-              urlCheck.url,
+              targetsCheck.activeUrl,
+              targetsJson,
               nextCode,
               nextClicks,
               nextNote,
@@ -1136,7 +1661,8 @@ export function createApp(options = {}) {
           }
         } else {
           stmts.updateSameSlug.run(
-            urlCheck.url,
+            targetsCheck.activeUrl,
+            targetsJson,
             nextCode,
             nextClicks,
             nextNote,
@@ -1148,30 +1674,27 @@ export function createApp(options = {}) {
           );
         }
 
+        const updated = normalizeRow(stmts.getBySlug.get(newCheck.slug));
         const diffParts = [];
-        if (existing.slug !== newCheck.slug) diffParts.push(`路径: ${existing.slug} -> ${newCheck.slug}`);
-        if (existing.url !== urlCheck.url) diffParts.push(`地址: ${existing.url} -> ${urlCheck.url}`);
+        if (existing.slug !== updated.slug) diffParts.push(`路径: ${existing.slug} -> ${updated.slug}`);
+        if (existing.url !== updated.url) diffParts.push(`当前地址: ${existing.url} -> ${updated.url}`);
+        if (existing.targets.length !== updated.targets.length) {
+          diffParts.push(`候选数: ${existing.targets.length} -> ${updated.targets.length}`);
+        }
         if (existing.status_code !== nextCode) diffParts.push(`状态码: ${existing.status_code} -> ${nextCode}`);
         if (resetClicks) diffParts.push('清零点击统计');
-        writeAudit('LINK_UPDATE', newCheck.slug, diffParts.join(' | ') || '更新备注', ctx);
+        writeAudit('LINK_UPDATE', updated.slug, diffParts.join(' | ') || '更新链接配置', ctx);
 
-        return sendJson(res, 200, {
-          link: {
-            slug: newCheck.slug,
-            url: urlCheck.url,
-            status_code: nextCode,
-            clicks: nextClicks,
-            note: nextNote,
-            enabled: nextEnabled,
-            locked: nextLocked,
-            created_at: existing.created_at,
-            updated_at: now,
-            last_accessed_at: nextLastAccessed,
-          },
-        });
+        if (updated.enabled && updated.targets.length > 1 && getConfiguredPatrolIntervalSec() > 0) {
+          setImmediate(() => {
+            runHealthPatrol({ targetSlug: updated.slug }).catch(() => {});
+          });
+        }
+
+        return sendJson(res, 200, { link: updated });
       }
 
-      // 13. 快捷启停（受防篡改锁保护）
+      // 快捷启停
       if (subPath === '/links/toggle' && method === 'PATCH') {
         const body = await readJsonBody(req);
         const slugCheck = normalizeAndValidateSlug(body.slug);
@@ -1192,7 +1715,7 @@ export function createApp(options = {}) {
         return sendJson(res, 200, { link: { ...existing, enabled: nextEnabled, updated_at: now } });
       }
 
-      // 14. 单条链接防篡改加锁 / 解锁
+      // 单条链接防篡改加锁 / 解锁
       if (subPath === '/links/lock' && method === 'PATCH') {
         const body = await readJsonBody(req);
         const slugCheck = normalizeAndValidateSlug(body.slug);
@@ -1210,7 +1733,7 @@ export function createApp(options = {}) {
         return sendJson(res, 200, { link: { ...existing, locked: nextLocked, updated_at: now } });
       }
 
-      // 15. 删除短链接（受防篡改锁保护，且支持兜底清理任何异常格式旧主键）
+      // 删除短链接
       if (subPath === '/links' && method === 'DELETE') {
         const body = await readJsonBody(req);
         const rawSlug = stripInvisibleChars(body.slug);
@@ -1230,7 +1753,7 @@ export function createApp(options = {}) {
         return sendJson(res, 200, { ok: true });
       }
 
-      // 16. 批量导入 JSON（自动跳过已加锁的核心链接，防止被意外覆盖）
+      // 批量导入 JSON（兼容带 targets 备用池的新备份格式与单 url 旧格式）
       if (subPath === '/import' && method === 'POST') {
         const body = await readJsonBody(req);
         const list = Array.isArray(body.links) ? body.links : [];
@@ -1253,8 +1776,12 @@ export function createApp(options = {}) {
               continue;
             }
             const sc = normalizeAndValidateSlug(String(raw.slug || ''));
-            const uc = validateTargetUrl(String(raw.url || ''), ctx, sc.ok ? sc.slug : '');
-            if (!sc.ok || !uc.ok) {
+            if (!sc.ok) {
+              skipped += 1;
+              continue;
+            }
+            const tc = parseAndValidateCandidateTargets(raw, ctx, sc.slug, []);
+            if (!tc.ok) {
               skipped += 1;
               continue;
             }
@@ -1270,7 +1797,8 @@ export function createApp(options = {}) {
 
             const info = stmts.upsertImport.run(
               sc.slug,
-              uc.url,
+              tc.activeUrl,
+              JSON.stringify(tc.targets),
               Number(raw.status_code) === 301 ? 301 : 302,
               safeClicks,
               stripInvisibleChars(raw.note || '').slice(0, 200),
@@ -1283,7 +1811,7 @@ export function createApp(options = {}) {
             if (Number(info.changes) > 0) {
               imported += 1;
             } else {
-              skipped += 1; // 已锁定的同路径链接被保护跳过
+              skipped += 1;
             }
           }
           db.exec('COMMIT');
@@ -1307,7 +1835,7 @@ export function createApp(options = {}) {
   }
 
   // ==========================================================================
-  // 页面渲染（前台 404 / 首页状态页 & 可视化后台）
+  // 页面渲染（前台 404 / 首页状态页 & 可视化管理后台）
   // ==========================================================================
 
   function sendLandingOr404(res, { host, isRoot, slug }) {
@@ -1420,7 +1948,7 @@ export function createApp(options = {}) {
       min-height: 100vh;
     }
     .hidden { display: none !important; }
-    button, input, select { font-family: inherit; font-size: 14px; }
+    button, input, select, textarea { font-family: inherit; font-size: 14px; }
 
     .navbar {
       background: var(--surface);
@@ -1488,7 +2016,7 @@ export function createApp(options = {}) {
     }
     .link-btn:hover { text-decoration: underline; }
 
-    .container { max-width: 1180px; margin: 24px auto; padding: 0 20px 48px; }
+    .container { max-width: 1220px; margin: 24px auto; padding: 0 20px 48px; }
 
     .center-wrap {
       min-height: calc(100vh - 80px);
@@ -1549,13 +2077,14 @@ export function createApp(options = {}) {
       padding: 16px;
       display: flex;
       flex-wrap: wrap;
-      gap: 12px;
+      gap: 10px;
       align-items: center;
       justify-content: space-between;
       margin-bottom: 16px;
     }
-    .search-box { flex: 1; min-width: 220px; max-width: 400px; }
-    .input, .select {
+    .toolbar-left { display: flex; flex-wrap: wrap; gap: 10px; flex: 1; min-width: 240px; }
+    .search-box { flex: 1; min-width: 200px; max-width: 340px; }
+    .input, .select, .textarea {
       width: 100%;
       padding: 9px 12px;
       border: 1px solid var(--border);
@@ -1565,7 +2094,15 @@ export function createApp(options = {}) {
       outline: none;
       transition: border-color 0.15s;
     }
-    .input:focus, .select:focus {
+    .textarea {
+      resize: vertical;
+      min-height: 92px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre;
+    }
+    .input:focus, .select:focus, .textarea:focus {
       border-color: var(--primary);
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
     }
@@ -1605,8 +2142,9 @@ export function createApp(options = {}) {
       word-break: break-all;
     }
     .slug-link:hover { text-decoration: underline; }
+    .url-row-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .url-text {
-      max-width: 320px;
+      max-width: 330px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -1620,11 +2158,14 @@ export function createApp(options = {}) {
       border-radius: 6px;
       font-size: 12px;
       font-weight: 600;
+      white-space: nowrap;
     }
     .tag-302 { background: #eff6ff; color: #1d4ed8; }
     .tag-301 { background: var(--warn-bg); color: var(--warn-text); }
     .tag-locked { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; font-size: 11px; padding: 1px 6px; }
-    .tag-safe { background: var(--success-bg); color: #15803d; }
+    .tag-safe { background: var(--success-bg); color: #15803d; font-size: 11px; padding: 1px 7px; }
+    .tag-failover { background: #fef9c3; color: #854d0e; border: 1px solid #fde047; font-size: 11px; padding: 1px 7px; }
+    .tag-dead { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; font-size: 11px; padding: 1px 7px; }
     .clicks-num { font-weight: 700; font-size: 14px; }
     .time-sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
 
@@ -1669,7 +2210,7 @@ export function createApp(options = {}) {
       background: var(--surface);
       border-radius: 16px;
       width: 100%;
-      max-width: 520px;
+      max-width: 580px;
       max-height: 90vh;
       overflow-y: auto;
       padding: 24px;
@@ -1720,9 +2261,28 @@ export function createApp(options = {}) {
       flex: 1;
       min-width: 0;
     }
-    .form-hint { font-size: 12px; color: var(--muted); margin-top: 5px; }
+    .form-hint { font-size: 12px; color: var(--muted); margin-top: 5px; line-height: 1.5; }
     .checkbox-row { display: flex; align-items: center; gap: 8px; }
     .modal-footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+
+    .target-health-list {
+      margin-top: 8px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #f8fafc;
+      max-height: 160px;
+      overflow-y: auto;
+      font-size: 12px;
+    }
+    .target-health-item {
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      align-items: center;
+    }
+    .target-health-item:last-child { border-bottom: none; }
 
     .sec-box {
       border: 1px solid var(--border);
@@ -1732,7 +2292,7 @@ export function createApp(options = {}) {
       margin-bottom: 18px;
     }
     .audit-list {
-      max-height: 320px;
+      max-height: 300px;
       overflow-y: auto;
       border: 1px solid var(--border);
       border-radius: 10px;
@@ -1816,9 +2376,14 @@ export function createApp(options = {}) {
   <main id="dashboardView" class="container hidden">
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="stat-label">自定义链接总数</div>
+        <div class="stat-label">自定义路由总数</div>
         <div id="statTotalLinks" class="stat-value">0</div>
         <div id="statActiveLinks" class="stat-extra">启用中 0 条 · 已加锁 0 条</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">链接健康与自动切换</div>
+        <div id="statHealthStatus" class="stat-value" style="font-size: 19px; padding-top: 4px;">待巡检</div>
+        <div id="statHealthExtra" class="stat-extra">自动检测失效域名并切换备用</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">累计总点击访问量</div>
@@ -1828,15 +2393,23 @@ export function createApp(options = {}) {
       <div class="stat-card" style="cursor: pointer;" id="securityStatCard" title="点击查看安全防护设置与操作审计日志">
         <div class="stat-label">防篡改安全状态（点击查看日志）</div>
         <div id="statSecStatus" class="stat-value" style="font-size: 19px; padding-top: 4px;">检测中...</div>
-        <div id="statSecExtra" class="stat-extra">查看近期登录 IP 与修改记录</div>
+        <div id="statSecExtra" class="stat-extra">查看近期登录 IP 与自动切换日志</div>
       </div>
     </div>
 
     <div class="toolbar">
-      <div class="search-box">
-        <input id="searchInput" type="search" class="input" placeholder="搜索路径 (如 abc)、目标网址或备注..." />
+      <div class="toolbar-left">
+        <div class="search-box">
+          <input id="searchInput" type="search" class="input" placeholder="搜索路径、目标网址或备注..." />
+        </div>
+        <select id="healthFilterSelect" class="select" style="width: auto; min-width: 150px;">
+          <option value="all">全部健康状态</option>
+          <option value="abnormal">仅看失效 / 已切备用</option>
+          <option value="multi">仅看多备用池路由</option>
+        </select>
       </div>
-      <div style="display: flex; gap: 10px;">
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <button id="checkAllHealthBtn" class="btn btn-outline" type="button">立即检测存活</button>
         <button id="refreshBtn" class="btn btn-outline" type="button">刷新</button>
         <button id="createBtn" class="btn btn-primary" type="button">+ 新建自定义跳转</button>
       </div>
@@ -1848,7 +2421,7 @@ export function createApp(options = {}) {
           <thead>
             <tr>
               <th>自定义路径</th>
-              <th>目标跳转地址 / 备注</th>
+              <th>当前生效目标地址 / 备用池状态</th>
               <th>跳转方式</th>
               <th>访问统计 (点击 / 最近访问)</th>
               <th>启用</th>
@@ -1881,32 +2454,36 @@ export function createApp(options = {}) {
           </div>
           <div class="slug-input-group">
             <span id="slugOriginPrefix" class="slug-prefix"></span>
-            <input id="slugInput" type="text" placeholder="例如 abc 或 promo/2026（填 @ 代表域名首页）" required />
+            <input id="slugInput" type="text" placeholder="例如 abc 或 download（填 @ 代表域名首页）" required />
           </div>
-          <div class="form-hint">访问该路径时将自动跳转到下方目标网址；支持字母、数字、连字符、多级路径。</div>
         </div>
 
         <div class="form-group">
-          <label class="form-label" for="urlInput">目标跳转网址 (URL) *</label>
-          <input id="urlInput" type="text" class="input" placeholder="https://example.com/your-target-page" required />
+          <div class="form-label">
+            <label for="urlInput">目标跳转网址（支持填多个备用网址，每行 1 个）*</label>
+            <span id="candidateCountHint" style="font-size: 12px; color: var(--primary); font-weight: 400;">共 1 个网址</span>
+          </div>
+          <textarea id="urlInput" class="textarea" rows="4" placeholder="https://主域名.cloudfront.net/download?channel=xxx&#10;https://备用域名1.cloudfront.net/download?channel=xxx&#10;https://备用域名2.cloudfront.net/download?channel=xxx" required></textarea>
+          <div class="form-hint">按从上到下优先级生效：默认使用第 1 个正常网址；系统定时自动检测，一旦当前网址打不开、超时或报错，自动无缝切换至下一个正常网址！</div>
+          <div id="editTargetsHealthBox" class="target-health-list hidden"></div>
         </div>
 
         <div class="form-group">
           <label class="form-label" for="statusCodeSelect">跳转类型</label>
           <select id="statusCodeSelect" class="select">
-            <option value="302">302 临时跳转（推荐：后台修改地址立即生效，不漏统计）</option>
-            <option value="301">301 永久跳转（适合固定不变的 SEO 权重传递，浏览器会缓存）</option>
+            <option value="302">302 临时跳转（强烈推荐：自动切换备用链接后全网立即生效，不被浏览器缓存）</option>
+            <option value="301">301 永久跳转（仅适合永不更换的固定网址，浏览器会缓存旧地址）</option>
           </select>
         </div>
 
         <div class="form-group">
           <label class="form-label" for="noteInput">备注说明（选填）</label>
-          <input id="noteInput" type="text" class="input" placeholder="例如：公众号菜单活动页 / 备用下载链接" maxlength="200" />
+          <input id="noteInput" type="text" class="input" placeholder="例如：渠道包下载主备池 / 落地页" maxlength="200" />
         </div>
 
         <div class="form-group checkbox-row">
           <input id="lockLinkCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
-          <label for="lockLinkCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">保存后立即开启「防篡改锁」（解锁前禁止修改或删除）</label>
+          <label for="lockLinkCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">保存后开启「防篡改锁」（禁止人工误改或删除，不影响系统在上方备用池内自动切换）</label>
         </div>
 
         <div id="editExtraOptions" class="form-group checkbox-row hidden">
@@ -1922,12 +2499,33 @@ export function createApp(options = {}) {
     </div>
   </div>
 
-  <!-- 安全中心与操作审计日志弹窗 -->
+  <!-- 安全中心、自动巡检设置与操作审计日志弹窗 -->
   <div id="securityModal" class="modal-backdrop hidden">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3>防篡改安全中心与审计日志</h3>
+        <h3>安全中心、自动巡检与审计日志</h3>
         <button id="closeSecurityModalBtn" class="btn btn-outline btn-sm" type="button">✕</button>
+      </div>
+
+      <div class="sec-box">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+          <div>
+            <div style="font-weight: 700; font-size: 15px;">链接失效自动巡检频率</div>
+            <div style="font-size: 12px; color: var(--muted); margin-top: 2px;">
+              后台自动定时检测所有启用链接的连通性（零文件流下载，不耗流量），发现失效立即切换至备用正常网址。
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <select id="patrolIntervalSelect" class="select" style="width: auto; padding: 6px 10px; font-size: 13px;">
+              <option value="60">每 1 分钟巡检一次</option>
+              <option value="180">每 3 分钟巡检一次 (推荐)</option>
+              <option value="300">每 5 分钟巡检一次</option>
+              <option value="600">每 10 分钟巡检一次</option>
+              <option value="0">关闭后台自动巡检</option>
+            </select>
+            <button id="savePatrolConfigBtn" type="button" class="btn btn-primary btn-sm">保存频率</button>
+          </div>
+        </div>
       </div>
 
       <div class="sec-box">
@@ -1945,10 +2543,9 @@ export function createApp(options = {}) {
           </div>
         </div>
 
-        <!-- 绑定 2FA 表单区 -->
         <form id="enable2faForm" class="hidden" style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);">
           <div style="font-size: 13px; margin-bottom: 10px; line-height: 1.6;">
-            1. 打开手机上的身份验证器 App（如 <strong>Microsoft Authenticator</strong>、<strong>Google Authenticator</strong>、<strong>iOS 密码</strong> 或 <strong>1Password</strong>），选择「手动输入设置密钥」：<br />
+            1. 打开手机上的身份验证器 App（如 <strong>Microsoft Authenticator</strong>、<strong>Google Authenticator</strong> 或 <strong>iOS 密码</strong>），选择「手动输入设置密钥」：<br />
             密钥：<code id="totpSecretDisplay" style="font-size: 14px; font-weight: 700; color: #1d4ed8;"></code>
             <button id="copyTotpSecretBtn" type="button" class="link-btn" style="margin-left: 8px;">复制密钥</button>
           </div>
@@ -1959,7 +2556,6 @@ export function createApp(options = {}) {
           <button type="submit" class="btn btn-primary btn-sm">验证并正式启用 2FA</button>
         </form>
 
-        <!-- 关闭 2FA 表单区 -->
         <form id="disable2faForm" class="hidden" style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);">
           <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 10px;">
             <input id="disable2faPw" type="password" class="input" placeholder="输入当前后台登录密码" required />
@@ -1970,7 +2566,7 @@ export function createApp(options = {}) {
       </div>
 
       <div>
-        <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">最近 100 条后台登录与链接变更审计记录</div>
+        <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">最近 100 条后台登录、自动故障切换与链接修改记录</div>
         <div id="auditListWrap" class="audit-list"></div>
       </div>
     </div>
@@ -1981,8 +2577,10 @@ export function createApp(options = {}) {
   <script nonce="${nonce}">
     (function () {
       var API_BASE = ${safeApiBaseJson};
+      var LF = String.fromCharCode(10);
       var origin = window.location.origin;
       var allLinks = [];
+      var currentPatrolInterval = 180;
       var toastTimer = null;
       var sessionRequiresTotp = false;
 
@@ -1996,7 +2594,7 @@ export function createApp(options = {}) {
         clearTimeout(toastTimer);
         toastTimer = setTimeout(function () {
           el.className = 'toast hidden';
-        }, 3200);
+        }, 3400);
       }
 
       async function apiFetch(subPath, options) {
@@ -2022,7 +2620,7 @@ export function createApp(options = {}) {
       }
 
       function formatTime(iso) {
-        if (!iso) return '暂无访问记录';
+        if (!iso) return '暂无记录';
         var d = new Date(iso);
         if (isNaN(d.getTime())) return iso;
         var diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
@@ -2052,17 +2650,61 @@ export function createApp(options = {}) {
         }
       }
 
+      function summarizeRouteHealth(item) {
+        var targets = item.targets || [];
+        var total = targets.length;
+        var checkedCount = 0;
+        var healthyCount = 0;
+        var deadCount = 0;
+        for (var i = 0; i < total; i++) {
+          if (targets[i].healthy === true) {
+            checkedCount++;
+            healthyCount++;
+          } else if (targets[i].healthy === false) {
+            checkedCount++;
+            deadCount++;
+          }
+        }
+        var allDead = checkedCount > 0 && deadCount === total;
+        var hasAbnormal = allDead || item.active_index > 0 || deadCount > 0;
+        return {
+          total: total,
+          checkedCount: checkedCount,
+          healthyCount: healthyCount,
+          deadCount: deadCount,
+          allDead: allDead,
+          hasAbnormal: hasAbnormal
+        };
+      }
+
+      function buildTargetsTooltip(item) {
+        var targets = item.targets || [];
+        return targets.map(function (t, idx) {
+          var mark = t.url === item.url ? '[当前生效] ' : '';
+          var st = t.healthy === true ? '✓ 正常' : (t.healthy === false ? '✗ 失效' : '• 待检');
+          return '#' + (idx + 1) + ' ' + mark + st + ' (' + (t.last_status || '待检测') + ') - ' + readableUrl(t.url);
+        }).join(LF);
+      }
+
       function renderTable() {
         var keyword = document.getElementById('searchInput').value.trim().toLowerCase();
+        var filterMode = document.getElementById('healthFilterSelect').value;
+
         var filtered = allLinks.filter(function (item) {
+          var h = summarizeRouteHealth(item);
+          if (filterMode === 'abnormal' && !h.hasAbnormal) return false;
+          if (filterMode === 'multi' && h.total <= 1) return false;
+
           if (!keyword) return true;
-          var dispUrl = readableUrl(item.url).toLowerCase();
-          return (
-            item.slug.toLowerCase().indexOf(keyword) !== -1 ||
-            item.url.toLowerCase().indexOf(keyword) !== -1 ||
-            dispUrl.indexOf(keyword) !== -1 ||
-            (item.note || '').toLowerCase().indexOf(keyword) !== -1
-          );
+          if (item.slug.toLowerCase().indexOf(keyword) !== -1) return true;
+          if ((item.note || '').toLowerCase().indexOf(keyword) !== -1) return true;
+          for (var i = 0; i < (item.targets || []).length; i++) {
+            var u = item.targets[i].url;
+            if (u.toLowerCase().indexOf(keyword) !== -1 || readableUrl(u).toLowerCase().indexOf(keyword) !== -1) {
+              return true;
+            }
+          }
+          return false;
         });
 
         var tbody = document.getElementById('linksTableBody');
@@ -2073,7 +2715,7 @@ export function createApp(options = {}) {
           emptyEl.classList.remove('hidden');
           emptyEl.textContent = allLinks.length === 0
             ? '暂无跳转规则，点击右上角「+ 新建自定义跳转」添加第一条短链接吧！'
-            : '没有找到匹配搜索条件的短链接';
+            : '没有找到匹配筛选条件的跳转规则';
           return;
         }
         emptyEl.classList.add('hidden');
@@ -2122,12 +2764,48 @@ export function createApp(options = {}) {
           tdSlug.appendChild(slugWrap);
 
           var tdUrl = document.createElement('td');
+          var urlTop = document.createElement('div');
+          urlTop.className = 'url-row-top';
+
           var urlDiv = document.createElement('div');
           urlDiv.className = 'url-text';
           var pretty = readableUrl(item.url);
-          urlDiv.title = pretty;
+          urlDiv.title = buildTargetsTooltip(item);
           urlDiv.textContent = pretty;
-          tdUrl.appendChild(urlDiv);
+          urlTop.appendChild(urlDiv);
+
+          var h = summarizeRouteHealth(item);
+          var badge = document.createElement('span');
+          badge.title = buildTargetsTooltip(item);
+          if (h.allDead) {
+            badge.className = 'tag tag-dead';
+            var activeTarget = (item.targets && item.targets[item.active_index]) || {};
+            badge.textContent = h.total > 1
+              ? ('全部失效 (0/' + h.total + ')')
+              : ('已失效 · ' + (activeTarget.last_status || '不可达'));
+            urlTop.appendChild(badge);
+          } else if (h.total > 1) {
+            if (item.active_index > 0) {
+              badge.className = 'tag tag-failover';
+              badge.textContent = '已切备用 #' + (item.active_index + 1) + ' (' + (h.total - h.deadCount) + '/' + h.total + ' 可用)';
+            } else if (h.deadCount > 0) {
+              badge.className = 'tag tag-failover';
+              badge.textContent = '主用正常 (' + (h.total - h.deadCount) + '/' + h.total + ' 可用)';
+            } else if (h.checkedCount > 0) {
+              badge.className = 'tag tag-safe';
+              badge.textContent = '主备 ' + h.total + '/' + h.total + ' 正常';
+            } else {
+              badge.className = 'tag tag-302';
+              badge.textContent = '共 ' + h.total + ' 个候选';
+            }
+            urlTop.appendChild(badge);
+          } else if (h.checkedCount > 0 && h.healthyCount === 1) {
+            badge.className = 'tag tag-safe';
+            badge.textContent = '正常';
+            urlTop.appendChild(badge);
+          }
+
+          tdUrl.appendChild(urlTop);
           if (item.note) {
             var noteDiv = document.createElement('div');
             noteDiv.className = 'note-text';
@@ -2181,12 +2859,39 @@ export function createApp(options = {}) {
           tdOps.style.textAlign = 'right';
           tdOps.style.whiteSpace = 'nowrap';
 
+          var probeOneBtn = document.createElement('button');
+          probeOneBtn.type = 'button';
+          probeOneBtn.className = 'btn btn-outline btn-sm';
+          probeOneBtn.style.marginRight = '6px';
+          probeOneBtn.textContent = '测活';
+          probeOneBtn.title = '立即检测该路径下所有候选网址并自动切换';
+          probeOneBtn.onclick = async function () {
+            probeOneBtn.disabled = true;
+            probeOneBtn.textContent = '...';
+            try {
+              var res = await apiFetch('/health-check', {
+                method: 'POST',
+                body: { slug: item.slug }
+              });
+              showToast(
+                res.switchedRoutes > 0
+                  ? '检测到失效，已自动切换至正常备用网址！'
+                  : (res.unhealthyRoutes > 0 ? '警告：该路径下的目标网址已失效！' : '检测正常')
+              , res.unhealthyRoutes > 0);
+              await loadLinks();
+            } catch (err) {
+              showToast(err.message, true);
+            } finally {
+              probeOneBtn.disabled = false;
+              probeOneBtn.textContent = '测活';
+            }
+          };
+
           var lockBtn = document.createElement('button');
           lockBtn.type = 'button';
           lockBtn.className = 'btn btn-outline btn-sm';
           lockBtn.style.marginRight = '6px';
           lockBtn.textContent = item.locked ? '解锁' : '锁定';
-          lockBtn.title = item.locked ? '解除防篡改锁定以允许编辑' : '锁定该链接防止任何修改或误删';
           lockBtn.onclick = async function () {
             try {
               await apiFetch('/links/lock', {
@@ -2228,6 +2933,7 @@ export function createApp(options = {}) {
             }
           };
 
+          tdOps.appendChild(probeOneBtn);
           tdOps.appendChild(lockBtn);
           tdOps.appendChild(editBtn);
           tdOps.appendChild(delBtn);
@@ -2251,10 +2957,34 @@ export function createApp(options = {}) {
             '启用中 ' + data.stats.activeLinks + ' 条 · 已加锁 ' + (data.stats.lockedLinks || 0) + ' 条';
           document.getElementById('statTotalClicks').textContent = data.stats.totalClicks.toLocaleString();
 
+          if (data.patrol) {
+            currentPatrolInterval = data.patrol.intervalSec;
+            var hEl = document.getElementById('statHealthStatus');
+            var hExtra = document.getElementById('statHealthExtra');
+            var deadCnt = data.stats.deadRouteCount || 0;
+            var swCnt = data.stats.failoverActiveCount || 0;
+
+            if (deadCnt > 0) {
+              hEl.textContent = deadCnt + ' 条路由无可用链接';
+              hEl.style.color = '#dc2626';
+            } else if (swCnt > 0) {
+              hEl.textContent = '已自动切换 ' + swCnt + ' 条备用';
+              hEl.style.color = '#d97706';
+            } else {
+              hEl.textContent = data.patrol.lastPatrolAt ? '全部路由正常' : '守护运行中';
+              hEl.style.color = '#16a34a';
+            }
+
+            var intervalLabel = currentPatrolInterval > 0
+              ? ('每 ' + Math.round(currentPatrolInterval / 60) + ' 分钟自动巡检')
+              : '自动巡检已关闭';
+            hExtra.textContent = intervalLabel + (data.patrol.lastPatrolAt ? (' · 上次: ' + formatTime(data.patrol.lastPatrolAt)) : '');
+          }
+
           if (data.security) {
             var secEl = document.getElementById('statSecStatus');
             var secExtra = document.getElementById('statSecExtra');
-            secEl.textContent = data.security.totpEnabled ? '2FA 双重保护已开启' : '基础密码保护 (点此开启2FA)';
+            secEl.textContent = data.security.totpEnabled ? '2FA 双重保护已开启' : '基础密码保护 (点此设2FA)';
             secEl.style.color = data.security.totpEnabled ? '#16a34a' : '#2563eb';
             var failCnt = data.security.recentFailedLogins24h || 0;
             secExtra.textContent =
@@ -2279,13 +3009,66 @@ export function createApp(options = {}) {
         document.getElementById('loginTotpGroup').classList.toggle('hidden', !sessionRequiresTotp);
       }
 
+      function updateCandidateCountHint() {
+        var raw = document.getElementById('urlInput').value;
+        var lines = raw.split(LF).map(function (s) { return s.trim(); }).filter(Boolean);
+        var n = lines.length;
+        document.getElementById('candidateCountHint').textContent =
+          n > 1 ? ('已配置 ' + n + ' 个主备网址 (自动故障切换)') : '共 1 个网址';
+      }
+
       function openModal(editItem) {
         var modal = document.getElementById('linkModal');
         var isEdit = Boolean(editItem);
-        document.getElementById('modalTitle').textContent = isEdit ? '编辑跳转规则' : '新建自定义跳转';
+        document.getElementById('modalTitle').textContent = isEdit ? '编辑跳转规则与备用池' : '新建自定义跳转';
         document.getElementById('editOldSlug').value = isEdit ? editItem.slug : '';
         document.getElementById('slugInput').value = isEdit ? editItem.slug : '';
-        document.getElementById('urlInput').value = isEdit ? readableUrl(editItem.url) : '';
+
+        var healthBox = document.getElementById('editTargetsHealthBox');
+        healthBox.innerHTML = '';
+
+        if (isEdit) {
+          var targets = editItem.targets || [{ url: editItem.url }];
+          document.getElementById('urlInput').value = targets.map(function (t) {
+            return readableUrl(t.url);
+          }).join(LF);
+
+          if (targets.some(function (t) { return t.healthy !== null; })) {
+            healthBox.classList.remove('hidden');
+            targets.forEach(function (t, idx) {
+              var row = document.createElement('div');
+              row.className = 'target-health-item';
+              var left = document.createElement('span');
+              left.style.overflow = 'hidden';
+              left.style.textOverflow = 'ellipsis';
+              left.style.whiteSpace = 'nowrap';
+              left.textContent = '#' + (idx + 1) + ' ' + readableUrl(t.url);
+              var right = document.createElement('span');
+              right.style.whiteSpace = 'nowrap';
+              right.style.fontWeight = '600';
+              if (t.healthy === true) {
+                right.style.color = '#16a34a';
+                right.textContent = (t.url === editItem.url ? '[当前使用] ' : '') + '✓ ' + (t.last_status || '正常');
+              } else if (t.healthy === false) {
+                right.style.color = '#dc2626';
+                right.textContent = '✗ ' + (t.last_status || '已失效');
+              } else {
+                right.style.color = '#64748b';
+                right.textContent = '待检测';
+              }
+              row.appendChild(left);
+              row.appendChild(right);
+              healthBox.appendChild(row);
+            });
+          } else {
+            healthBox.classList.add('hidden');
+          }
+        } else {
+          document.getElementById('urlInput').value = '';
+          healthBox.classList.add('hidden');
+        }
+
+        updateCandidateCountHint();
         document.getElementById('statusCodeSelect').value = isEdit ? String(editItem.status_code) : '302';
         document.getElementById('noteInput').value = isEdit ? (editItem.note || '') : '';
         document.getElementById('lockLinkCheckbox').checked = isEdit ? Boolean(editItem.locked) : false;
@@ -2304,6 +3087,8 @@ export function createApp(options = {}) {
 
       function actionLabel(act) {
         var map = {
+          AUTO_FAILOVER: '⚡ 失效自动切换备用链接',
+          PATROL_CONFIG: '修改自动巡检频率',
           LOGIN_SUCCESS: '登录成功',
           LOGIN_FAILED: '登录失败拦截',
           LOGOUT: '退出登录',
@@ -2324,6 +3109,12 @@ export function createApp(options = {}) {
         document.getElementById('enable2faForm').classList.add('hidden');
         document.getElementById('disable2faForm').classList.add('hidden');
         document.getElementById('securityModal').classList.remove('hidden');
+
+        var sel = document.getElementById('patrolIntervalSelect');
+        if ([0, 60, 180, 300, 600].indexOf(currentPatrolInterval) !== -1) {
+          sel.value = String(currentPatrolInterval);
+        }
+
         try {
           var data = await apiFetch('/security/logs');
           var badge = document.getElementById('totpBadge');
@@ -2355,6 +3146,8 @@ export function createApp(options = {}) {
             left.textContent = actionLabel(row.action) + (row.target ? (' · ' + row.target) : '');
             if (row.action === 'LOGIN_FAILED' || row.action === 'LINK_DELETE') {
               left.style.color = '#dc2626';
+            } else if (row.action === 'AUTO_FAILOVER') {
+              left.style.color = '#d97706';
             }
             var right = document.createElement('span');
             right.style.fontWeight = '400';
@@ -2369,7 +3162,7 @@ export function createApp(options = {}) {
 
             var meta = document.createElement('div');
             meta.className = 'audit-meta';
-            meta.textContent = '来源 IP: ' + (row.ip || '未知');
+            meta.textContent = '来源: ' + (row.ip === 'system' ? '系统自动巡检' : (row.ip || '未知'));
 
             item.appendChild(top);
             if (row.detail) item.appendChild(detail);
@@ -2380,6 +3173,39 @@ export function createApp(options = {}) {
           showToast(err.message, true);
         }
       }
+
+      document.getElementById('urlInput').oninput = updateCandidateCountHint;
+
+      document.getElementById('checkAllHealthBtn').onclick = async function () {
+        var btn = document.getElementById('checkAllHealthBtn');
+        btn.disabled = true;
+        btn.textContent = '正在巡检...';
+        try {
+          var res = await apiFetch('/health-check', { method: 'POST', body: {} });
+          showToast(
+            '巡检完成：共检测 ' + res.checkedRoutes + ' 条路由，自动切换备用 ' +
+            res.switchedRoutes + ' 条' + (res.unhealthyRoutes > 0 ? ('，完全失效 ' + res.unhealthyRoutes + ' 条') : '')
+          , res.unhealthyRoutes > 0);
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '立即检测存活';
+        }
+      };
+
+      document.getElementById('savePatrolConfigBtn').onclick = async function () {
+        var sec = Number(document.getElementById('patrolIntervalSelect').value);
+        try {
+          await apiFetch('/health-check/config', { method: 'PUT', body: { interval_sec: sec } });
+          currentPatrolInterval = sec;
+          showToast(sec === 0 ? '已关闭后台自动巡检' : '自动巡检频率已更新');
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
 
       document.getElementById('loginForm').onsubmit = async function (e) {
         e.preventDefault();
@@ -2504,6 +3330,7 @@ export function createApp(options = {}) {
       });
       document.getElementById('refreshBtn').onclick = function () { loadLinks(); };
       document.getElementById('searchInput').oninput = renderTable;
+      document.getElementById('healthFilterSelect').onchange = renderTable;
 
       document.getElementById('randomSlugBtn').onclick = function () {
         var chars = 'abcdefghijkmnpqrstuvwxyz23456789';
@@ -2518,19 +3345,14 @@ export function createApp(options = {}) {
         e.preventDefault();
         var oldSlug = document.getElementById('editOldSlug').value;
         var slug = document.getElementById('slugInput').value.trim();
-        var rawUrl = document.getElementById('urlInput').value.trim();
-        var lowerUrl = rawUrl.toLowerCase();
-        var hasScheme = lowerUrl.indexOf('://') !== -1 ||
-          lowerUrl.indexOf('javascript:') === 0 ||
-          lowerUrl.indexOf('data:') === 0 ||
-          lowerUrl.indexOf('mailto:') === 0 ||
-          lowerUrl.indexOf('vbscript:') === 0;
-        if (rawUrl && !hasScheme && rawUrl.indexOf('.') !== -1) {
-          rawUrl = 'https://' + rawUrl;
-        }
+        var lines = document.getElementById('urlInput').value
+          .split(LF)
+          .map(function (s) { return s.trim(); })
+          .filter(Boolean);
+
         var payload = {
           slug: slug,
-          url: rawUrl,
+          urls: lines,
           status_code: Number(document.getElementById('statusCodeSelect').value),
           note: document.getElementById('noteInput').value.trim(),
           locked: document.getElementById('lockLinkCheckbox').checked
@@ -2542,13 +3364,16 @@ export function createApp(options = {}) {
             payload.old_slug = oldSlug;
             payload.reset_clicks = document.getElementById('resetClicksCheckbox').checked;
             await apiFetch('/links', { method: 'PUT', body: payload });
-            showToast('跳转规则已更新');
+            showToast(lines.length > 1 ? '已保存（后台正自动核验主备链接存活）' : '跳转规则已更新');
           } else {
             await apiFetch('/links', { method: 'POST', body: payload });
-            showToast('新建跳转成功');
+            showToast(lines.length > 1 ? '新建成功（后台正自动核验主备链接存活）' : '新建跳转成功');
           }
           closeModal();
           await loadLinks();
+          if (lines.length > 1) {
+            setTimeout(loadLinks, 2200);
+          }
         } catch (err) {
           showToast(err.message, true);
         } finally {
@@ -2637,12 +3462,10 @@ export function createApp(options = {}) {
       const pathname = ctx.parsedUrl.pathname;
       const method = (req.method || 'GET').toUpperCase();
 
-      // 1. Docker 容器健康检查接口
       if (pathname === '/healthz') {
         return sendJson(res, 200, { status: 'ok' });
       }
 
-      // 2. 后台管理 API（受可选 IP 白名单保护）
       if (pathname.startsWith(apiPrefix)) {
         if (!isAdminIpAllowed(ctx)) {
           return sendLandingOr404(res, { host: ctx.host, isRoot: false, slug: pathname.slice(1) });
@@ -2655,7 +3478,6 @@ export function createApp(options = {}) {
         return res.end('Method Not Allowed');
       }
 
-      // 3. 可视化管理后台入口（受可选 IP 白名单保护）
       if (pathname === adminPath || pathname === adminPath + '/') {
         if (!isAdminIpAllowed(ctx)) {
           return sendLandingOr404(res, { host: ctx.host, isRoot: false, slug: pathname.slice(1) });
@@ -2663,7 +3485,6 @@ export function createApp(options = {}) {
         return sendAdminHtml(res);
       }
 
-      // 4. 静态爬虫与图标路径
       if (pathname === '/favicon.ico') {
         res.writeHead(204, { 'Cache-Control': 'public, max-age=86400' });
         return res.end();
@@ -2673,7 +3494,6 @@ export function createApp(options = {}) {
         return res.end('User-agent: *\nDisallow:\n');
       }
 
-      // 5. 短路径查询与重定向
       let slug = '@';
       if (pathname !== '/') {
         try {
@@ -2734,7 +3554,14 @@ export function createApp(options = {}) {
     handler,
     adminPath,
     passwordConfigured,
+    runHealthPatrol,
     close() {
+      isClosed = true;
+      shutdownAbort.abort();
+      if (patrolTimer) {
+        clearInterval(patrolTimer);
+        patrolTimer = null;
+      }
       db.close();
     },
   };

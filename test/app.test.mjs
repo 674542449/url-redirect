@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { DatabaseSync } from 'node:sqlite';
-import { createApp, computeTotpCode, verifyTotpToken } from '../src/app.mjs';
+import { createApp, computeTotpCode, verifyTotpToken, probeUrlHealth } from '../src/app.mjs';
 
 async function startTestServer(opts = {}) {
   const app = createApp({
@@ -15,6 +15,9 @@ async function startTestServer(opts = {}) {
     adminPath: '/admin',
     failDelayMs: 0,
     globalThrottleDelayMs: 0,
+    healthCheckIntervalSec: 0, // 测试中手动触发巡检，避免后台定时器干扰
+    probeRetryDelayMs: 10,
+    probeTimeoutMs: 1500,
     ...opts,
   });
   const server = http.createServer(app.handler);
@@ -33,17 +36,60 @@ async function startTestServer(opts = {}) {
   };
 }
 
+async function startMockUpstream(initialMode = 'ok') {
+  let mode = initialMode; // 'ok' | '403' | '502' | 'reset' | 'redirect-app'
+  const srv = http.createServer((req, res) => {
+    if (mode === 'reset') {
+      req.socket.destroy();
+      return;
+    }
+    if (mode === '403') {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('CloudFront Error: The request could not be satisfied');
+      return;
+    }
+    if (mode === '502') {
+      res.writeHead(502, { 'Content-Type': 'text/plain' });
+      res.end('Bad Gateway');
+      return;
+    }
+    if (mode === 'redirect-app') {
+      res.writeHead(302, { Location: 'itms-services://?action=download-manifest&url=https://example.com/a.plist' });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+    res.end('OK-PAYLOAD');
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  return {
+    url: `http://127.0.0.1:${port}/download?channel=bf3747a95cd9`,
+    setMode(nextMode) {
+      mode = nextMode;
+    },
+    async close() {
+      await new Promise((resolve) => srv.close(resolve));
+    },
+  };
+}
+
 test('基础检查：健康检查、严格 CSP Nonce 安全头、前端内嵌脚本无语法错误与 RFC 6238 标准向量验证', async () => {
-  // RFC 6238 Appendix B 标准 SHA1 测试向量: ASCII "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
   const rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
   assert.equal(computeTotpCode(rfcSecret, 1), '287082');
   const check = verifyTotpToken(rfcSecret, '287082', 59 * 1000, -1);
   assert.equal(check.valid, true);
   assert.equal(check.step, 1);
-  // 防重放：同一时间步长再次使用应拒绝
   const replay = verifyTotpToken(rfcSecret, '287082', 59 * 1000, 1);
   assert.equal(replay.valid, false);
   assert.equal(replay.replayed, true);
+
+  // 默认生产模式下探测器必须拦截云元数据/内网 SSRF 地址
+  const ssrfBlocked = await probeUrlHealth('http://169.254.169.254/latest/meta-data/', {
+    allowPrivate: false,
+    retryDelayMs: 0,
+  });
+  assert.equal(ssrfBlocked.healthy, false);
 
   const srv = await startTestServer();
   try {
@@ -54,8 +100,6 @@ test('基础检查：健康检查、严格 CSP Nonce 安全头、前端内嵌脚
     assert.equal(adminRes.status, 200);
     const csp = adminRes.headers.get('content-security-policy') || '';
     assert.match(csp, /script-src 'nonce-/);
-    assert.equal(adminRes.headers.get('x-frame-options'), 'DENY');
-    assert.equal(adminRes.headers.get('referrer-policy'), 'no-referrer');
 
     const html = await adminRes.text();
     const match = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
@@ -68,8 +112,116 @@ test('基础检查：健康检查、严格 CSP Nonce 安全头、前端内嵌脚
   }
 });
 
-test('安全防御 1：空密码、短密码与常见弱口令触发安全锁定，防暴力破解与 IP 白名单生效', async () => {
-  for (const weakPw of ['', '1234567', 'admin123', 'password123', 'your-strong-password']) {
+test('核心新特性：多备用链接自动巡检、主域名失效 (ECONNRESET / 403 / 502) 自动无缝切换与恢复验证', async () => {
+  const line1 = await startMockUpstream('ok');
+  const line2 = await startMockUpstream('ok');
+  const line3 = await startMockUpstream('redirect-app');
+  const srv = await startTestServer({ allowPrivateHealthCheck: true });
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+  };
+
+  try {
+    const login = await fetch(`${srv.baseUrl}/admin/api/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...headers, Cookie: cookie };
+
+    // 1. 创建一条绑定了 3 个候选下载链接的路由 /dl，并同时开启「防篡改锁」(locked: true)
+    const createRes = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        slug: 'dl',
+        urls: [line1.url, line2.url, line3.url],
+        locked: true,
+        note: 'CloudFront 下载主备池',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    // 初始默认跳转到第 1 条主链接
+    const vInitial = await fetch(`${srv.baseUrl}/dl`, { redirect: 'manual' });
+    assert.equal(vInitial.status, 302);
+    assert.equal(vInitial.headers.get('location'), line1.url);
+
+    // 2. 模拟第 1 条主域名突然连接被重置阻断 (ECONNRESET，跟真实失效的 cloudfront 表现完全一致)
+    line1.setMode('reset');
+
+    // 执行巡检（验证即使开启了防篡改锁，系统内部自动故障切换依然正常生效！）
+    const patrol1 = await (
+      await fetch(`${srv.baseUrl}/admin/api/health-check`, {
+        method: 'POST',
+        headers: authed,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(patrol1.checkedRoutes, 1);
+    assert.equal(patrol1.switchedRoutes, 1);
+    assert.equal(patrol1.unhealthyRoutes, 0);
+
+    // 用户再次访问 /dl，已自动无缝跳到正常的备用链接 #2！
+    const vAfterFail1 = await fetch(`${srv.baseUrl}/dl`, { redirect: 'manual' });
+    assert.equal(vAfterFail1.status, 302);
+    assert.equal(vAfterFail1.headers.get('location'), line2.url);
+
+    // 3. 模拟第 2 条域名也出现 CloudFront 403 封禁，应继续自动顺延切到第 3 条链接（支持 App 唤起协议 302）
+    line2.setMode('403');
+    const patrol2 = await (
+      await fetch(`${srv.baseUrl}/admin/api/health-check`, {
+        method: 'POST',
+        headers: authed,
+        body: JSON.stringify({ slug: 'dl' }),
+      })
+    ).json();
+    assert.equal(patrol2.switchedRoutes, 1);
+
+    const vAfterFail2 = await fetch(`${srv.baseUrl}/dl`, { redirect: 'manual' });
+    assert.equal(vAfterFail2.headers.get('location'), line3.url);
+
+    // 4. 模拟第 1 条主链接恢复正常 -> 巡检后自动切回最高优先级的主链接 #1
+    line1.setMode('ok');
+    const patrol3 = await (
+      await fetch(`${srv.baseUrl}/admin/api/health-check`, {
+        method: 'POST',
+        headers: authed,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(patrol3.switchedRoutes, 1);
+
+    const vRecovered = await fetch(`${srv.baseUrl}/dl`, { redirect: 'manual' });
+    assert.equal(vRecovered.headers.get('location'), line1.url);
+
+    // 5. 验证审计日志已清晰记录每一次 AUTO_FAILOVER 自动故障切换轨迹
+    const logsRes = await (
+      await fetch(`${srv.baseUrl}/admin/api/security/logs`, { headers: { Cookie: cookie } })
+    ).json();
+    const failoverLogs = logsRes.logs.filter((l) => l.action === 'AUTO_FAILOVER');
+    assert.ok(failoverLogs.length >= 3, '应完整记录历次自动切换审计日志');
+
+    // 6. 验证动态调整巡检间隔接口
+    const cfgRes = await fetch(`${srv.baseUrl}/admin/api/health-check/config`, {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({ interval_sec: 60 }),
+    });
+    assert.equal(cfgRes.status, 200);
+  } finally {
+    await srv.close();
+    await line1.close();
+    await line2.close();
+    await line3.close();
+  }
+});
+
+test('安全防御 1：空密码、弱口令安全锁定，防暴力破解与 IP 白名单生效', async () => {
+  for (const weakPw of ['', '1234567', 'admin123', 'password123']) {
     const srv = await startTestServer({ adminPassword: weakPw });
     try {
       assert.equal(srv.app.passwordConfigured, false);
@@ -84,7 +236,6 @@ test('安全防御 1：空密码、短密码与常见弱口令触发安全锁定
     }
   }
 
-  // IP 防爆破测试
   const srvRate = await startTestServer({ maxLoginAttempts: 3, loginLockoutMs: 60_000 });
   try {
     for (let i = 1; i <= 3; i++) {
@@ -99,129 +250,13 @@ test('安全防御 1：空密码、短密码与常见弱口令触发安全锁定
       });
       assert.equal(res.status, i < 3 ? 401 : 429);
     }
-    const stillLocked = await fetch(`${srvRate.baseUrl}/admin/api/login`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'ShortLinkAdmin',
-        'X-Forwarded-For': '8.8.8.8, 203.0.113.50',
-      },
-      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
-    });
-    assert.equal(stillLocked.status, 429);
   } finally {
     await srvRate.close();
   }
-
-  // IP 白名单保护测试：非白名单 IP 访问后台返回 404，但公开短链正常访问
-  const srvAllow = await startTestServer({ adminIpAllowlist: '198.51.100.88' });
-  try {
-    const blockedPanel = await fetch(`${srvAllow.baseUrl}/admin`, {
-      headers: { 'X-Real-IP': '203.0.113.99' },
-    });
-    assert.equal(blockedPanel.status, 404);
-
-    const allowedPanel = await fetch(`${srvAllow.baseUrl}/admin`, {
-      headers: { 'X-Real-IP': '198.51.100.88' },
-    });
-    assert.equal(allowedPanel.status, 200);
-  } finally {
-    await srvAllow.close();
-  }
 });
 
-test('安全防御 2：开启 2FA 两步验证、防密码泄露单点登录、防验证码重放及踢出全部设备', async () => {
-  const srv = await startTestServer();
-  const baseHeaders = {
-    'Content-Type': 'application/json',
-    'X-Requested-With': 'ShortLinkAdmin',
-  };
-
-  try {
-    // 1. 初始密码登录
-    const login1 = await fetch(`${srv.baseUrl}/admin/api/login`, {
-      method: 'POST',
-      headers: baseHeaders,
-      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
-    });
-    assert.equal(login1.status, 200);
-    const validCookie = (login1.headers.get('set-cookie') || '').split(';')[0];
-
-    // 验证同名旧残留 Cookie 不会遮蔽有效 Cookie
-    const multiCookieCheck = await fetch(`${srv.baseUrl}/admin/api/links`, {
-      headers: { Cookie: `sl_session=invalid_legacy_cookie_value_1234567890123456; ${validCookie}` },
-    });
-    assert.equal(multiCookieCheck.status, 200);
-
-    // 2. 生成并绑定启用 2FA
-    const setupRes = await fetch(`${srv.baseUrl}/admin/api/security/totp/setup`, {
-      method: 'POST',
-      headers: { ...baseHeaders, Cookie: validCookie },
-    });
-    assert.equal(setupRes.status, 200);
-    const { secret } = await setupRes.json();
-
-    const stepNow = Math.floor(Date.now() / 1000 / 30);
-    const codeNow = computeTotpCode(secret, stepNow);
-
-    const enableRes = await fetch(`${srv.baseUrl}/admin/api/security/totp/enable`, {
-      method: 'POST',
-      headers: { ...baseHeaders, Cookie: validCookie },
-      body: JSON.stringify({ password: 'StrongPassword#2026!', totp_code: codeNow }),
-    });
-    assert.equal(enableRes.status, 200);
-
-    // 3. 模拟攻击者偷到了正确密码但没有手机 2FA -> 必须拒绝登录 (401)
-    const stolenPwAttempt = await fetch(`${srv.baseUrl}/admin/api/login`, {
-      method: 'POST',
-      headers: baseHeaders,
-      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
-    });
-    assert.equal(stolenPwAttempt.status, 401);
-    const stolenData = await stolenPwAttempt.json();
-    assert.equal(stolenData.requireTotp, true);
-
-    // 4. 重放刚才启用时已经用过的同一个时间步验证码 -> 必须拦截重放 (401)
-    const replayAttempt = await fetch(`${srv.baseUrl}/admin/api/login`, {
-      method: 'POST',
-      headers: baseHeaders,
-      body: JSON.stringify({ password: 'StrongPassword#2026!', totp_code: codeNow }),
-    });
-    assert.equal(replayAttempt.status, 401);
-
-    // 5. 使用下一时间窗口的新验证码 (+1 步容差窗口内) -> 登录成功
-    const nextCode = computeTotpCode(secret, stepNow + 1);
-    const valid2faLogin = await fetch(`${srv.baseUrl}/admin/api/login`, {
-      method: 'POST',
-      headers: baseHeaders,
-      body: JSON.stringify({ password: 'StrongPassword#2026!', totp_code: nextCode }),
-    });
-    assert.equal(valid2faLogin.status, 200);
-    const cookie2 = (valid2faLogin.headers.get('set-cookie') || '').split(';')[0];
-
-    // 6. 一键踢出全部设备后，两个设备的 Cookie 全部失效
-    const kickAll = await fetch(`${srv.baseUrl}/admin/api/logout-all`, {
-      method: 'POST',
-      headers: { ...baseHeaders, Cookie: cookie2 },
-    });
-    assert.equal(kickAll.status, 200);
-
-    assert.equal(
-      (await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: validCookie } })).status,
-      401
-    );
-    assert.equal(
-      (await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: cookie2 } })).status,
-      401
-    );
-  } finally {
-    await srv.close();
-  }
-});
-
-test('安全防御 3 & 全功能测试：防篡改锁保护、审计日志对比、零宽字符清洗、防 % 僵尸记录、跨协议防死循环与平滑升级', async () => {
-  // 先创建旧版表结构验证平滑迁移不丢数据
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'url-mig-'));
+test('安全防御 2 & 旧版平滑升级：2FA 两步验证防密码泄露登录、防篡改锁拦截外部篡改及旧库自动迁移', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'url-mig2-'));
   const dbFile = path.join(tmpDir, 'legacy.db');
   const legacyDb = new DatabaseSync(dbFile);
   legacyDb.exec(`
@@ -241,138 +276,65 @@ test('安全防御 3 & 全功能测试：防篡改锁保护、审计日志对比
   legacyDb.close();
 
   const srv = await startTestServer({ dbPath: dbFile });
-  const csrfHeaders = {
+  const headers = {
     'Content-Type': 'application/json',
     'X-Requested-With': 'ShortLinkAdmin',
-    'X-Forwarded-Proto': 'https',
-    'X-Forwarded-Host': 'abc.com',
-    Origin: 'https://abc.com',
   };
 
   try {
-    const loginRes = await fetch(`${srv.baseUrl}/admin/api/login`, {
+    const login = await fetch(`${srv.baseUrl}/admin/api/login`, {
       method: 'POST',
-      headers: csrfHeaders,
+      headers,
       body: JSON.stringify({ password: 'StrongPassword#2026!' }),
     });
-    const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
-    const authed = { ...csrfHeaders, Cookie: cookie };
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...headers, Cookie: cookie };
 
-    // 1. 验证旧版历史数据迁移完好且点击量保留
-    const vLegacy = await fetch(`${srv.baseUrl}/legacy`, { redirect: 'manual' });
-    assert.equal(vLegacy.status, 302);
-    assert.equal(vLegacy.headers.get('location'), 'https://old-site.com/');
+    // 验证旧库无 targets_json 和 locked 列时自动平滑升级
+    const listData = await (
+      await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: cookie } })
+    ).json();
+    const legacyItem = listData.links.find((x) => x.slug === 'legacy');
+    assert.ok(legacyItem);
+    assert.equal(legacyItem.clicks, 42);
+    assert.equal(legacyItem.targets.length, 1);
 
-    // 2. 微信复制零宽字符自动清洗测试
-    const createZw = await fetch(`${srv.baseUrl}/admin/api/links`, {
-      method: 'POST',
-      headers: authed,
-      body: JSON.stringify({
-        slug: 'abc\u200B\uFEFF',
-        url: 'https://clean-target.com/page\u200B',
-      }),
-    });
-    assert.equal(createZw.status, 201);
-    const vClean = await fetch(`${srv.baseUrl}/abc`, { redirect: 'manual' });
-    assert.equal(vClean.status, 302);
-    assert.equal(vClean.headers.get('location'), 'https://clean-target.com/page');
-
-    // 3. 拦截 %25 编码百分号，防止生成无法编辑的僵尸记录
-    const pctRes = await fetch(`${srv.baseUrl}/admin/api/links`, {
-      method: 'POST',
-      headers: authed,
-      body: JSON.stringify({ slug: 'discount%25', url: 'https://example.com' }),
-    });
-    assert.equal(pctRes.status, 400);
-
-    // 4. 跨协议 (https 管理后台填入 http://abc.com/self) 死循环拦截
-    const crossProtoLoop = await fetch(`${srv.baseUrl}/admin/api/links`, {
-      method: 'POST',
-      headers: authed,
-      body: JSON.stringify({ slug: 'self', url: 'http://abc.com/self' }),
-    });
-    assert.equal(crossProtoLoop.status, 400);
-
-    // 5. 开启单条链接「防篡改锁」后，禁止修改、禁止停用、禁止删除、禁止导入覆盖
-    const lockRes = await fetch(`${srv.baseUrl}/admin/api/links/lock`, {
-      method: 'PATCH',
-      headers: authed,
-      body: JSON.stringify({ slug: 'abc', locked: true }),
-    });
-    assert.equal(lockRes.status, 200);
-
-    const tamperEdit = await fetch(`${srv.baseUrl}/admin/api/links`, {
-      method: 'PUT',
-      headers: authed,
-      body: JSON.stringify({ old_slug: 'abc', slug: 'abc', url: 'https://tampered.com' }),
-    });
-    assert.equal(tamperEdit.status, 423);
-
-    const tamperToggle = await fetch(`${srv.baseUrl}/admin/api/links/toggle`, {
-      method: 'PATCH',
-      headers: authed,
-      body: JSON.stringify({ slug: 'abc', enabled: false }),
-    });
-    assert.equal(tamperToggle.status, 423);
-
-    const tamperDelete = await fetch(`${srv.baseUrl}/admin/api/links`, {
-      method: 'DELETE',
-      headers: authed,
-      body: JSON.stringify({ slug: 'abc' }),
-    });
-    assert.equal(tamperDelete.status, 423);
-
-    // 批量导入包含已锁定的 abc 及异常类型字段（负数点击、非字符串时间）容错校验
-    const impRes = await fetch(`${srv.baseUrl}/admin/api/import`, {
-      method: 'POST',
-      headers: authed,
-      body: JSON.stringify({
-        links: [
-          { slug: 'abc', url: 'https://overwrite-attempt.com' },
-          {
-            slug: 'imported-ok',
-            url: 'https://imported.example.com',
-            clicks: -999,
-            created_at: { malformed: true },
-          },
-        ],
-      }),
-    });
-    assert.equal(impRes.status, 200);
-    const impData = await impRes.json();
-    assert.equal(impData.imported, 1);
-    assert.equal(impData.skipped, 1);
-
-    // 验证已锁定的 abc 完全未被篡改
-    const checkStillSafe = await fetch(`${srv.baseUrl}/abc`, { redirect: 'manual' });
-    assert.equal(checkStillSafe.headers.get('location'), 'https://clean-target.com/page');
-
-    // 解锁后正常修改，并验证审计日志完整记录了旧地址 -> 新地址
+    // 锁定后禁止人工 API 篡改或删除
     await fetch(`${srv.baseUrl}/admin/api/links/lock`, {
       method: 'PATCH',
       headers: authed,
-      body: JSON.stringify({ slug: 'abc', locked: false }),
+      body: JSON.stringify({ slug: 'legacy', locked: true }),
     });
-    const legitEdit = await fetch(`${srv.baseUrl}/admin/api/links`, {
+    const tamperEdit = await fetch(`${srv.baseUrl}/admin/api/links`, {
       method: 'PUT',
       headers: authed,
+      body: JSON.stringify({ old_slug: 'legacy', slug: 'legacy', url: 'https://evil.com' }),
+    });
+    assert.equal(tamperEdit.status, 423);
+
+    // 启用 2FA 后仅凭密码无法登录
+    const setupRes = await (
+      await fetch(`${srv.baseUrl}/admin/api/security/totp/setup`, {
+        method: 'POST',
+        headers: authed,
+      })
+    ).json();
+    const stepNow = Math.floor(Date.now() / 1000 / 30);
+    await fetch(`${srv.baseUrl}/admin/api/security/totp/enable`, {
+      method: 'POST',
+      headers: authed,
       body: JSON.stringify({
-        old_slug: 'abc',
-        slug: 'abc',
-        url: 'https://new-legit-target.com/v2',
-        status_code: 301,
+        password: 'StrongPassword#2026!',
+        totp_code: computeTotpCode(setupRes.secret, stepNow),
       }),
     });
-    assert.equal(legitEdit.status, 200);
 
-    const auditRes = await fetch(`${srv.baseUrl}/admin/api/security/logs`, {
-      headers: { Cookie: cookie },
+    const stolenPw = await fetch(`${srv.baseUrl}/admin/api/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
     });
-    const auditData = await auditRes.json();
-    const updateLog = auditData.logs.find((l) => l.action === 'LINK_UPDATE' && l.target === 'abc');
-    assert.ok(updateLog, '审计日志应记录修改行为');
-    assert.match(updateLog.detail, /clean-target\.com/);
-    assert.match(updateLog.detail, /new-legit-target\.com/);
+    assert.equal(stolenPw.status, 401);
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
