@@ -340,3 +340,88 @@ test('安全防御 2 & 旧版平滑升级：2FA 两步验证防密码泄露登�
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('独立 IP 点击去重统计：同一 IP 多次访问不重复计数，不同 IP / 不同路径独立计数，清零统计后可重新计数', async () => {
+  const srv = await startTestServer();
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+  };
+
+  try {
+    const login = await fetch(`${srv.baseUrl}/admin/api/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...headers, Cookie: cookie };
+
+    await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ slug: 'abc', url: 'https://example.com/a' }),
+    });
+    await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ slug: 'efg', url: 'https://example.com/b' }),
+    });
+
+    // IP 1 连续点击 /abc 5 次 -> 只应计 1 次
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`${srv.baseUrl}/abc`, {
+        redirect: 'manual',
+        headers: { 'X-Real-IP': '203.0.113.10' },
+      });
+      assert.equal(r.status, 302);
+    }
+
+    // IP 2 连续点击 /abc 3 次 -> /abc 累计应为 2 次
+    for (let i = 0; i < 3; i++) {
+      await fetch(`${srv.baseUrl}/abc`, {
+        redirect: 'manual',
+        headers: { 'X-Real-IP': '198.51.100.22' },
+      });
+    }
+
+    // IP 1 点击另一条路径 /efg -> /efg 应正常计为 1 次
+    await fetch(`${srv.baseUrl}/efg`, {
+      redirect: 'manual',
+      headers: { 'X-Real-IP': '203.0.113.10' },
+    });
+
+    const list1 = await (
+      await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: cookie } })
+    ).json();
+    const abc1 = list1.links.find((x) => x.slug === 'abc');
+    const efg1 = list1.links.find((x) => x.slug === 'efg');
+    assert.equal(abc1.clicks, 2);
+    assert.equal(efg1.clicks, 1);
+
+    // 后台勾选「清零点击统计」保存后，IP 去重记录也同步清空，IP 1 再次访问可重新计为 1
+    await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({
+        old_slug: 'abc',
+        slug: 'abc',
+        url: 'https://example.com/a',
+        reset_clicks: true,
+      }),
+    });
+
+    await fetch(`${srv.baseUrl}/abc`, {
+      redirect: 'manual',
+      headers: { 'X-Real-IP': '203.0.113.10' },
+    });
+
+    const list2 = await (
+      await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: cookie } })
+    ).json();
+    const abc2 = list2.links.find((x) => x.slug === 'abc');
+    assert.equal(abc2.clicks, 1);
+  } finally {
+    await srv.close();
+  }
+});

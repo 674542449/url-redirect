@@ -469,6 +469,12 @@ export function createApp(options = {}) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_audit_logs_id ON audit_logs(id DESC);
+
+    CREATE TABLE IF NOT EXISTS link_click_ips (
+      slug TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      PRIMARY KEY (slug, ip_hash)
+    ) WITHOUT ROWID;
   `);
 
   // 平滑迁移旧版数据库表结构
@@ -494,6 +500,14 @@ export function createApp(options = {}) {
     recordClick: db.prepare(
       'UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE slug = ?'
     ),
+    touchLastAccessed: db.prepare(
+      'UPDATE links SET last_accessed_at = ? WHERE slug = ?'
+    ),
+    insertClickIp: db.prepare(
+      'INSERT OR IGNORE INTO link_click_ips (slug, ip_hash) VALUES (?, ?)'
+    ),
+    clearClickIpsBySlug: db.prepare('DELETE FROM link_click_ips WHERE slug = ?'),
+    renameClickIpsSlug: db.prepare('UPDATE OR IGNORE link_click_ips SET slug = ? WHERE slug = ?'),
     listAll: db.prepare(
       'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
     ),
@@ -575,6 +589,23 @@ export function createApp(options = {}) {
   };
 
   stmts.purgeInvalidSessions.run(Date.now(), pwFingerprint);
+
+  // 初始化数据库持久化独立 IP 去重盐值（容器重启或升级后同一 IP 依然不会重复计数，且防彩虹表反推原始访客 IP）
+  let clickIpSaltRow = stmts.getSetting.get('click_ip_salt');
+  if (!clickIpSaltRow || !clickIpSaltRow.value) {
+    const generatedSalt = crypto.randomBytes(16).toString('hex');
+    stmts.setSetting.run('click_ip_salt', generatedSalt);
+    clickIpSaltRow = { value: generatedSalt };
+  }
+  const clickIpSalt = String(clickIpSaltRow.value);
+
+  function hashClickIp(clientIp) {
+    return crypto
+      .createHash('sha256')
+      .update(`${clickIpSalt}::${normalizeIp(clientIp) || '0.0.0.0'}`)
+      .digest('hex')
+      .slice(0, 24);
+  }
 
   if (reset2faFlag) {
     stmts.deleteSetting.run('totp_secret');
@@ -1654,6 +1685,13 @@ export function createApp(options = {}) {
               nextLastAccessed
             );
             stmts.remove.run(existing.slug);
+            if (resetClicks) {
+              stmts.clearClickIpsBySlug.run(existing.slug);
+              stmts.clearClickIpsBySlug.run(newCheck.slug);
+            } else {
+              stmts.renameClickIpsSlug.run(newCheck.slug, existing.slug);
+              stmts.clearClickIpsBySlug.run(existing.slug);
+            }
             db.exec('COMMIT');
           } catch (txErr) {
             db.exec('ROLLBACK');
@@ -1672,6 +1710,9 @@ export function createApp(options = {}) {
             nextLastAccessed,
             newCheck.slug
           );
+          if (resetClicks) {
+            stmts.clearClickIpsBySlug.run(newCheck.slug);
+          }
         }
 
         const updated = normalizeRow(stmts.getBySlug.get(newCheck.slug));
@@ -1747,6 +1788,7 @@ export function createApp(options = {}) {
         }
 
         stmts.remove.run(targetSlug);
+        stmts.clearClickIpsBySlug.run(targetSlug);
         if (existing) {
           writeAudit('LINK_DELETE', targetSlug, `已删除 (原目标: ${existing.url})`, ctx);
         }
@@ -2386,9 +2428,9 @@ export function createApp(options = {}) {
         <div id="statHealthExtra" class="stat-extra">自动检测失效域名并切换备用</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">累计总点击访问量</div>
+        <div class="stat-label">累计独立 IP 点击量</div>
         <div id="statTotalClicks" class="stat-value">0</div>
-        <div class="stat-extra">实时记录点击与最后访问时间</div>
+        <div class="stat-extra">同一 IP 多次点击不重复计算</div>
       </div>
       <div class="stat-card" style="cursor: pointer;" id="securityStatCard" title="点击查看安全防护设置与操作审计日志">
         <div class="stat-label">防篡改安全状态（点击查看日志）</div>
@@ -3535,7 +3577,14 @@ export function createApp(options = {}) {
 
       if (method === 'GET') {
         try {
-          stmts.recordClick.run(new Date().toISOString(), link.slug);
+          const nowIso = new Date().toISOString();
+          const ipHash = hashClickIp(ctx.clientIp);
+          const dedupInfo = stmts.insertClickIp.run(link.slug, ipHash);
+          if (Number(dedupInfo.changes) > 0) {
+            stmts.recordClick.run(nowIso, link.slug);
+          } else {
+            stmts.touchLastAccessed.run(nowIso, link.slug);
+          }
         } catch (err) {
           console.error('Failed to record click:', err);
         }
