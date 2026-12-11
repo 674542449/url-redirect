@@ -1,0 +1,62 @@
+# Caddy v2 按需自动签发 HTTPS (On-Demand TLS) 配置示例
+#
+# 工作原理：
+# 1. 在管理后台「域名与 HTTPS」中添加新的自定义域名后，只需将域名 A 记录解析到本服务器 IP。
+# 2. 首次访问 https://你的新域名 时，Caddy 会自动向本机应用 /__internal/allow-domain 鉴权：
+#    - 已在后台添加并启用的域名 -> 返回 200 -> Caddy 自动申请并永久自动续期受信任的 HTTPS 证书。
+#    - 未授权域名或直接扫描服务器 IP -> 返回 403 -> Caddy 直接拒绝 TLS 握手，隐藏源站证书且不消耗签发配额。
+
+{
+	on_demand_tls {
+		# 请将 token 替换为与容器环境变量 INTERNAL_ASK_TOKEN 完全一致的随机密钥
+		ask http://127.0.0.1:8080/__internal/allow-domain?token=REPLACE_WITH_INTERNAL_ASK_TOKEN
+	}
+
+	servers {
+		# 信任本机与 Cloudflare 回源 IP，保障真实访客 IP 准确透传（用于独立 IP 点击去重与登录防爆破）
+		trusted_proxies static 127.0.0.1/8 ::1 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+		client_ip_headers CF-Connecting-IP X-Forwarded-For
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+
+	# 严禁公网访问内部鉴权端点
+	@internal path /__internal /__internal/*
+	respond @internal 404
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8080 {
+		header_up Host {host}
+		header_up X-Real-IP {client_ip}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {host}
+	}
+}
+
+http:// {
+	@internal path /__internal /__internal/*
+	respond @internal 404
+
+	# 若上游 CDN 以 Flexible 回源带 X-Forwarded-Proto: https 则直接反代，避免死循环；其余自动 308 跳转 HTTPS
+	@cf_https header X-Forwarded-Proto https
+	handle @cf_https {
+		reverse_proxy 127.0.0.1:8080 {
+			header_up Host {host}
+			header_up X-Real-IP {client_ip}
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	handle {
+		redir https://{host}{uri} 308
+	}
+}

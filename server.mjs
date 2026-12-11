@@ -11,11 +11,17 @@ const HOST = process.env.HOST || '0.0.0.0';
 const DB_PATH = process.env.DB_PATH || './data/links.db';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const ADMIN_PATH = process.env.ADMIN_PATH || '/admin';
+const PRIMARY_DOMAINS = process.env.PRIMARY_DOMAINS || '';
+const INTERNAL_ASK_TOKEN = process.env.INTERNAL_ASK_TOKEN || '';
+const SERVER_PUBLIC_IP = process.env.SERVER_PUBLIC_IP || '';
 
 const app = createApp({
   dbPath: DB_PATH,
   adminPassword: ADMIN_PASSWORD,
   adminPath: ADMIN_PATH,
+  primaryDomains: PRIMARY_DOMAINS,
+  internalAskToken: INTERNAL_ASK_TOKEN,
+  serverPublicIp: SERVER_PUBLIC_IP,
 });
 
 const server = http.createServer(app.handler);

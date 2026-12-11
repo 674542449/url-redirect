@@ -272,6 +272,12 @@ test('安全防御 2 & 旧版平滑升级：2FA 两步验证防密码泄露登�
       last_accessed_at TEXT
     );
     INSERT INTO links VALUES ('legacy', 'https://old-site.com/', 302, 42, '历史数据', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL);
+    CREATE TABLE link_click_ips (
+      slug TEXT NOT NULL,
+      ip_hash TEXT NOT NULL,
+      PRIMARY KEY (slug, ip_hash)
+    ) WITHOUT ROWID;
+    INSERT INTO link_click_ips VALUES ('legacy', 'old-ip-hash-001');
   `);
   legacyDb.close();
 
@@ -290,12 +296,13 @@ test('安全防御 2 & 旧版平滑升级：2FA 两步验证防密码泄露登�
     const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
     const authed = { ...headers, Cookie: cookie };
 
-    // 验证旧库无 targets_json 和 locked 列时自动平滑升级
+    // 验证旧库无 domain / targets_json / locked 列时自动平滑升级
     const listData = await (
       await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: cookie } })
     ).json();
     const legacyItem = listData.links.find((x) => x.slug === 'legacy');
     assert.ok(legacyItem);
+    assert.equal(legacyItem.domain, '*');
     assert.equal(legacyItem.clicks, 42);
     assert.equal(legacyItem.targets.length, 1);
 
@@ -518,5 +525,211 @@ test('顺畅访问优化：客户端并发测速选线 HTML (过滤已知死链)
     await deadNode.close();
     await fastNode.close();
     await backupNode.close();
+  }
+});
+
+test('自定义多域名管理与按需 HTTPS (Caddy ask) 鉴权、专属路由优先级、防自环及停用拦截验证', async () => {
+  const askToken = 'unit-test-ask-token-8f3c91';
+  const srv = await startTestServer({
+    primaryDomains: 'x.example.com',
+    internalAskToken: askToken,
+    serverPublicIp: '203.0.113.10',
+    domainVerifier: async (domain) => ({
+      status: 'active',
+      resolvedIps: ['203.0.113.10'],
+      message: `Mock verified HTTPS for ${domain}`,
+    }),
+  });
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+  };
+
+  try {
+    // 1. Caddy On-Demand TLS 内部鉴权接口安全校验
+    const noTokenAsk = await fetch(`${srv.baseUrl}/__internal/allow-domain?domain=x.example.com`);
+    assert.equal(noTokenAsk.status, 404, '未携带内部密钥应直接隐身返回 404');
+
+    const badTokenAsk = await fetch(`${srv.baseUrl}/__internal/allow-domain?domain=x.example.com&token=wrong`);
+    assert.equal(badTokenAsk.status, 404);
+
+    const primaryAsk = await fetch(
+      `${srv.baseUrl}/__internal/allow-domain?domain=x.example.com&token=${askToken}`
+    );
+    assert.equal(primaryAsk.status, 200);
+    assert.equal(await primaryAsk.text(), 'ok');
+
+    const unknownAsk = await fetch(
+      `${srv.baseUrl}/__internal/allow-domain?domain=evil.example.com&token=${askToken}`
+    );
+    assert.equal(unknownAsk.status, 403);
+
+    const ipAsk = await fetch(
+      `${srv.baseUrl}/__internal/allow-domain?domain=203.0.113.10&token=${askToken}`
+    );
+    assert.equal(ipAsk.status, 403);
+
+    // 2. 登录后台并验证主域名保护
+    const login = await fetch(`${srv.baseUrl}/admin/api/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...headers, Cookie: cookie };
+
+    const domainsInit = await (
+      await fetch(`${srv.baseUrl}/admin/api/domains`, { headers: { Cookie: cookie } })
+    ).json();
+    assert.equal(domainsInit.serverPublicIp, '203.0.113.10');
+    assert.equal(domainsInit.domains.length, 1);
+    assert.equal(domainsInit.domains[0].domain, 'x.example.com');
+    assert.equal(domainsInit.domains[0].is_primary, 1);
+
+    const delPrimary = await fetch(`${srv.baseUrl}/admin/api/domains`, {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ domain: 'x.example.com' }),
+    });
+    assert.equal(delPrimary.status, 400);
+
+    const disablePrimary = await fetch(`${srv.baseUrl}/admin/api/domains/toggle`, {
+      method: 'PATCH',
+      headers: authed,
+      body: JSON.stringify({ domain: 'x.example.com', enabled: false }),
+    });
+    assert.equal(disablePrimary.status, 400);
+
+    // 拒绝添加 IP 和内网保留域名
+    for (const invalidDomain of ['203.0.113.10', 'localhost', 'bad_domain', '*.example.com']) {
+      const badAdd = await fetch(`${srv.baseUrl}/admin/api/domains`, {
+        method: 'POST',
+        headers: authed,
+        body: JSON.stringify({ domain: invalidDomain }),
+      });
+      assert.equal(badAdd.status, 400, `非法域名 ${invalidDomain} 应被拒绝`);
+    }
+
+    // 3. 添加新自定义域名 y.example.com（含协议和大写测试自动归一化）
+    const addRes = await fetch(`${srv.baseUrl}/admin/api/domains`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ domain: 'HTTPS://Y.Example.COM/path', note: '推广专用域' }),
+    });
+    assert.equal(addRes.status, 201);
+    const addedData = await addRes.json();
+    assert.equal(addedData.domain.domain, 'y.example.com');
+
+    // 添加后 Caddy ask 接口立即放行自动签发 HTTPS
+    const yAsk = await fetch(
+      `${srv.baseUrl}/__internal/allow-domain?domain=y.example.com&token=${askToken}`
+    );
+    assert.equal(yAsk.status, 200);
+
+    // 触发检测 / 签发 HTTPS 接口
+    const verifyRes = await (
+      await fetch(`${srv.baseUrl}/admin/api/domains/verify`, {
+        method: 'POST',
+        headers: authed,
+        body: JSON.stringify({ domain: 'y.example.com' }),
+      })
+    ).json();
+    assert.equal(verifyRes.ok, true);
+    assert.equal(verifyRes.https_status, 'active');
+
+    // 4. 创建通用路由 (* /abc) 与专属域名路由 (y.example.com /abc)，验证优先级与防自环
+    const selfLoopRes = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        domain: '*',
+        slug: 'abc',
+        url: 'https://y.example.com/abc',
+      }),
+    });
+    assert.equal(selfLoopRes.status, 400, '通用规则指向已绑定的自定义域名同路径应被拦截防死循环');
+
+    const createGlobal = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        domain: '*',
+        slug: 'abc',
+        url: 'https://global.example.org/default',
+      }),
+    });
+    assert.equal(createGlobal.status, 201);
+
+    const createSpecial = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        domain: 'y.example.com',
+        slug: 'abc',
+        url: 'https://special.example.org/vip',
+      }),
+    });
+    assert.equal(createSpecial.status, 201);
+
+    // 通过 x.example.com 访问 /abc -> 命中通用规则
+    const hitX = await fetch(`${srv.baseUrl}/abc`, {
+      redirect: 'manual',
+      headers: { 'X-Forwarded-Host': 'x.example.com', 'X-Real-IP': '198.51.100.1' },
+    });
+    assert.equal(hitX.status, 302);
+    assert.equal(hitX.headers.get('location'), 'https://global.example.org/default');
+
+    // 通过 y.example.com 访问 /abc -> 优先命中 y.example.com 专属规则
+    const hitY = await fetch(`${srv.baseUrl}/abc`, {
+      redirect: 'manual',
+      headers: { 'X-Forwarded-Host': 'y.example.com', 'X-Real-IP': '198.51.100.1' },
+    });
+    assert.equal(hitY.status, 302);
+    assert.equal(hitY.headers.get('location'), 'https://special.example.org/vip');
+
+    // 5. 域名下存在专属规则时禁止直接删除（防断链）
+    const delBlocked = await fetch(`${srv.baseUrl}/admin/api/domains`, {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ domain: 'y.example.com' }),
+    });
+    assert.equal(delBlocked.status, 409);
+
+    // 6. 停用 y.example.com 后，ask 拒绝签发且前台跳转返回 404
+    const toggleOff = await fetch(`${srv.baseUrl}/admin/api/domains/toggle`, {
+      method: 'PATCH',
+      headers: authed,
+      body: JSON.stringify({ domain: 'y.example.com', enabled: false }),
+    });
+    assert.equal(toggleOff.status, 200);
+
+    const askDisabled = await fetch(
+      `${srv.baseUrl}/__internal/allow-domain?domain=y.example.com&token=${askToken}`
+    );
+    assert.equal(askDisabled.status, 403);
+
+    const hitDisabled = await fetch(`${srv.baseUrl}/abc`, {
+      redirect: 'manual',
+      headers: { 'X-Forwarded-Host': 'y.example.com' },
+    });
+    assert.equal(hitDisabled.status, 404);
+
+    // 7. 清理专属路由后，成功删除自定义域名
+    const delRoute = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ domain: 'y.example.com', slug: 'abc' }),
+    });
+    assert.equal(delRoute.status, 200);
+
+    const delOk = await fetch(`${srv.baseUrl}/admin/api/domains`, {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ domain: 'y.example.com' }),
+    });
+    assert.equal(delOk.status, 200);
+  } finally {
+    await srv.close();
   }
 });

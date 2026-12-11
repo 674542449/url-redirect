@@ -23,6 +23,7 @@ const MAX_ACTIVE_SESSIONS = 20;
 const MAX_RATE_LIMIT_ENTRIES = 5000;
 const MAX_AUDIT_LOGS = 500;
 const MAX_CANDIDATE_URLS = 30;
+const MAX_CUSTOM_DOMAINS = 200;
 const DEFAULT_PATROL_INTERVAL_SEC = 180; // 默认每 3 分钟自动巡检一次
 const DEFAULT_PROBE_TIMEOUT_MS = 6000;   // 单次探测超时 6 秒
 const PROBE_CONCURRENCY = 5;
@@ -56,6 +57,74 @@ class HttpError extends Error {
 
 function stripInvisibleChars(str) {
   return String(str || '').replace(/[\u200B-\u200D\uFEFF\u2060]/g, '').trim();
+}
+
+export function normalizeAndValidateDomain(rawDomain, { allowWildcard = false } = {}) {
+  if (rawDomain === undefined || rawDomain === null || rawDomain === '') {
+    if (allowWildcard) return { ok: true, domain: '*' };
+    return { ok: false, error: '请输入自定义域名' };
+  }
+  if (typeof rawDomain !== 'string') {
+    return { ok: false, error: '域名格式无效' };
+  }
+  const trimmed = stripInvisibleChars(rawDomain);
+  if (!trimmed || trimmed === '*' || trimmed.toLowerCase() === 'all') {
+    if (allowWildcard) return { ok: true, domain: '*' };
+    return { ok: false, error: '请输入具体的域名（不支持通配符 *）' };
+  }
+
+  let candidate = trimmed;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    try {
+      candidate = new URL(candidate).hostname;
+    } catch {
+      return { ok: false, error: '域名格式不正确，例如：go.example.com' };
+    }
+  } else {
+    candidate = candidate.split('/')[0].split('?')[0].split('#')[0];
+    // 剥离尾部端口（仅针对 hostname:port，不误伤 IPv6）
+    if (candidate.includes(':') && !candidate.startsWith('[')) {
+      candidate = candidate.split(':')[0];
+    }
+    try {
+      candidate = new URL(`https://${candidate}`).hostname;
+    } catch {
+      return { ok: false, error: '域名格式不正确，请只填写纯域名（例如 go.example.com）' };
+    }
+  }
+
+  const domain = candidate.replace(/\.+$/, '').toLowerCase();
+  if (!domain || domain.length < 3 || domain.length > 253) {
+    return { ok: false, error: '域名长度需在 3～253 个字符之间' };
+  }
+  if (net.isIP(domain.replace(/^\[|\]$/g, ''))) {
+    return { ok: false, error: '请填写域名，不能直接绑定 IP 地址（IP 无法自动申请 HTTPS 证书）' };
+  }
+  if (
+    domain === 'localhost' ||
+    domain.endsWith('.localhost') ||
+    domain.endsWith('.local') ||
+    domain.endsWith('.internal') ||
+    domain.endsWith('.arpa')
+  ) {
+    return { ok: false, error: '禁止添加本地或内网保留域名' };
+  }
+  if (!domain.includes('.') || domain.startsWith('.') || domain.includes('..')) {
+    return { ok: false, error: '请输入完整的域名（包含后缀，例如 go.example.com）' };
+  }
+
+  const labels = domain.split('.');
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+      return { ok: false, error: `域名 "${domain}" 包含非法字符或格式错误` };
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (!/^([a-z]{2,63}|xn--[a-z0-9-]{2,59})$/.test(tld)) {
+    return { ok: false, error: `域名后缀 ".${tld}" 不合法` };
+  }
+
+  return { ok: true, domain };
 }
 
 function isStrongAdminPassword(pw) {
@@ -410,6 +479,18 @@ export function createApp(options = {}) {
   const probeRetryDelayMs = options.probeRetryDelayMs !== undefined ? Number(options.probeRetryDelayMs) : 600;
   const allowPrivateHealthCheck = Boolean(options.allowPrivateHealthCheck);
 
+  const rawPrimaryDomains = String(options.primaryDomains ?? process.env.PRIMARY_DOMAINS ?? '').trim();
+  const primaryDomainsList = rawPrimaryDomains
+    ? rawPrimaryDomains
+        .split(',')
+        .map((d) => normalizeAndValidateDomain(d, { allowWildcard: false }))
+        .filter((r) => r.ok)
+        .map((r) => r.domain)
+    : [];
+  const internalAskToken = String(options.internalAskToken ?? process.env.INTERNAL_ASK_TOKEN ?? '').trim();
+  const serverPublicIp = String(options.serverPublicIp ?? process.env.SERVER_PUBLIC_IP ?? '').trim();
+  const customDomainVerifier = typeof options.domainVerifier === 'function' ? options.domainVerifier : null;
+
   const pwSalt = crypto.randomBytes(16);
   const expectedPwHash = passwordConfigured
     ? crypto.scryptSync(rawPassword, pwSalt, 32, { N: 16384, r: 8, p: 1 })
@@ -428,8 +509,19 @@ export function createApp(options = {}) {
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 5000;
 
+    CREATE TABLE IF NOT EXISTS custom_domains (
+      domain TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      is_primary INTEGER NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT '',
+      https_status TEXT NOT NULL DEFAULT 'pending',
+      https_checked_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS links (
-      slug TEXT PRIMARY KEY,
+      domain TEXT NOT NULL DEFAULT '*',
+      slug TEXT NOT NULL,
       url TEXT NOT NULL,
       targets_json TEXT NOT NULL DEFAULT '[]',
       status_code INTEGER NOT NULL DEFAULT 302,
@@ -441,7 +533,8 @@ export function createApp(options = {}) {
       wechat_tip INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      last_accessed_at TEXT
+      last_accessed_at TEXT,
+      PRIMARY KEY (domain, slug)
     );
 
     CREATE INDEX IF NOT EXISTS idx_links_created_at ON links(created_at DESC);
@@ -473,13 +566,14 @@ export function createApp(options = {}) {
     CREATE INDEX IF NOT EXISTS idx_audit_logs_id ON audit_logs(id DESC);
 
     CREATE TABLE IF NOT EXISTS link_click_ips (
+      domain TEXT NOT NULL DEFAULT '*',
       slug TEXT NOT NULL,
       ip_hash TEXT NOT NULL,
-      PRIMARY KEY (slug, ip_hash)
+      PRIMARY KEY (domain, slug, ip_hash)
     ) WITHOUT ROWID;
   `);
 
-  // 平滑迁移旧版数据库表结构
+  // 平滑迁移旧版数据库表结构（先补齐早期版本可能缺失的列，再原子迁移至多域名复合主键）
   const linkColumns = db.prepare('PRAGMA table_info(links)').all();
   if (!linkColumns.some((col) => col.name === 'locked')) {
     db.exec('ALTER TABLE links ADD COLUMN locked INTEGER NOT NULL DEFAULT 0;');
@@ -493,6 +587,69 @@ export function createApp(options = {}) {
   if (!linkColumns.some((col) => col.name === 'wechat_tip')) {
     db.exec('ALTER TABLE links ADD COLUMN wechat_tip INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!linkColumns.some((col) => col.name === 'domain')) {
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        CREATE TABLE links_v2 (
+          domain TEXT NOT NULL DEFAULT '*',
+          slug TEXT NOT NULL,
+          url TEXT NOT NULL,
+          targets_json TEXT NOT NULL DEFAULT '[]',
+          status_code INTEGER NOT NULL DEFAULT 302,
+          clicks INTEGER NOT NULL DEFAULT 0,
+          note TEXT NOT NULL DEFAULT '',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          locked INTEGER NOT NULL DEFAULT 0,
+          smart_route INTEGER NOT NULL DEFAULT 1,
+          wechat_tip INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_accessed_at TEXT,
+          PRIMARY KEY (domain, slug)
+        );
+        INSERT INTO links_v2 (
+          domain, slug, url, targets_json, status_code, clicks, note,
+          enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at
+        )
+        SELECT
+          '*', slug, url, targets_json, status_code, clicks, note,
+          enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at
+        FROM links;
+        DROP TABLE links;
+        ALTER TABLE links_v2 RENAME TO links;
+        CREATE INDEX IF NOT EXISTS idx_links_created_at ON links(created_at DESC);
+      `);
+      db.exec('COMMIT');
+    } catch (migErr) {
+      db.exec('ROLLBACK');
+      throw migErr;
+    }
+  }
+
+  const clickIpColumns = db.prepare('PRAGMA table_info(link_click_ips)').all();
+  if (!clickIpColumns.some((col) => col.name === 'domain')) {
+    db.exec('BEGIN');
+    try {
+      db.exec(`
+        CREATE TABLE link_click_ips_v2 (
+          domain TEXT NOT NULL DEFAULT '*',
+          slug TEXT NOT NULL,
+          ip_hash TEXT NOT NULL,
+          PRIMARY KEY (domain, slug, ip_hash)
+        ) WITHOUT ROWID;
+        INSERT OR IGNORE INTO link_click_ips_v2 (domain, slug, ip_hash)
+        SELECT '*', slug, ip_hash FROM link_click_ips;
+        DROP TABLE link_click_ips;
+        ALTER TABLE link_click_ips_v2 RENAME TO link_click_ips;
+      `);
+      db.exec('COMMIT');
+    } catch (migErr) {
+      db.exec('ROLLBACK');
+      throw migErr;
+    }
+  }
+
   const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all();
   if (!sessionColumns.some((col) => col.name === 'ip')) {
     db.exec("ALTER TABLE sessions ADD COLUMN ip TEXT NOT NULL DEFAULT '';");
@@ -502,48 +659,52 @@ export function createApp(options = {}) {
   }
 
   const stmts = {
-    getBySlug: db.prepare(
-      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links WHERE slug = ?'
+    getByKey: db.prepare(
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
     ),
     recordClick: db.prepare(
-      'UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE slug = ?'
+      'UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE domain = ? AND slug = ?'
     ),
     touchLastAccessed: db.prepare(
-      'UPDATE links SET last_accessed_at = ? WHERE slug = ?'
+      'UPDATE links SET last_accessed_at = ? WHERE domain = ? AND slug = ?'
     ),
     insertClickIp: db.prepare(
-      'INSERT OR IGNORE INTO link_click_ips (slug, ip_hash) VALUES (?, ?)'
+      'INSERT OR IGNORE INTO link_click_ips (domain, slug, ip_hash) VALUES (?, ?, ?)'
     ),
-    clearClickIpsBySlug: db.prepare('DELETE FROM link_click_ips WHERE slug = ?'),
-    renameClickIpsSlug: db.prepare('UPDATE OR IGNORE link_click_ips SET slug = ? WHERE slug = ?'),
+    clearClickIpsByKey: db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?'),
+    renameClickIpsKey: db.prepare(
+      'UPDATE OR IGNORE link_click_ips SET domain = ?, slug = ? WHERE domain = ? AND slug = ?'
+    ),
     listAll: db.prepare(
-      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
     ),
     listEnabled: db.prepare(
-      'SELECT slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
     ),
+    countLinksByDomain: db.prepare('SELECT COUNT(*) AS cnt FROM links WHERE domain = ?'),
+    groupLinkCountsByDomain: db.prepare("SELECT domain, COUNT(*) AS cnt FROM links WHERE domain != '*' GROUP BY domain"),
     insert: db.prepare(`
-      INSERT INTO links (slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
-    updateSameSlug: db.prepare(`
+    updateSameKey: db.prepare(`
       UPDATE links
       SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, smart_route = ?, wechat_tip = ?, updated_at = ?, last_accessed_at = ?
-      WHERE slug = ?
+      WHERE domain = ? AND slug = ?
     `),
     // 乐观锁回写探测状态：仅当 updated_at 未变时才更新，绝不覆盖管理员在探测期间做出的手工修改
     updateHealthOptimistic: db.prepare(`
       UPDATE links
       SET url = ?, targets_json = ?
-      WHERE slug = ? AND updated_at = ?
+      WHERE domain = ? AND slug = ? AND updated_at = ?
     `),
-    toggleEnabled: db.prepare('UPDATE links SET enabled = ?, updated_at = ? WHERE slug = ?'),
-    toggleLocked: db.prepare('UPDATE links SET locked = ?, updated_at = ? WHERE slug = ?'),
-    remove: db.prepare('DELETE FROM links WHERE slug = ?'),
+    toggleEnabled: db.prepare('UPDATE links SET enabled = ?, updated_at = ? WHERE domain = ? AND slug = ?'),
+    toggleLocked: db.prepare('UPDATE links SET locked = ?, updated_at = ? WHERE domain = ? AND slug = ?'),
+    remove: db.prepare('DELETE FROM links WHERE domain = ? AND slug = ?'),
     upsertImport: db.prepare(`
-      INSERT INTO links (slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(slug) DO UPDATE SET
+      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(domain, slug) DO UPDATE SET
         url = excluded.url,
         targets_json = excluded.targets_json,
         status_code = excluded.status_code,
@@ -555,6 +716,28 @@ export function createApp(options = {}) {
         updated_at = excluded.updated_at
       WHERE links.locked = 0
     `),
+    // 自定义域名与按需 HTTPS 授权管理
+    getDomain: db.prepare(
+      'SELECT domain, enabled, is_primary, note, https_status, https_checked_at, created_at FROM custom_domains WHERE domain = ?'
+    ),
+    listDomains: db.prepare(
+      'SELECT domain, enabled, is_primary, note, https_status, https_checked_at, created_at FROM custom_domains ORDER BY is_primary DESC, created_at ASC'
+    ),
+    countDomains: db.prepare('SELECT COUNT(*) AS cnt FROM custom_domains'),
+    upsertPrimaryDomain: db.prepare(`
+      INSERT INTO custom_domains (domain, enabled, is_primary, note, https_status, https_checked_at, created_at)
+      VALUES (?, 1, 1, '主域名', 'active', ?, ?)
+      ON CONFLICT(domain) DO UPDATE SET is_primary = 1, enabled = 1
+    `),
+    insertDomain: db.prepare(`
+      INSERT INTO custom_domains (domain, enabled, is_primary, note, https_status, https_checked_at, created_at)
+      VALUES (?, 1, 0, ?, 'pending', NULL, ?)
+    `),
+    toggleDomainEnabled: db.prepare('UPDATE custom_domains SET enabled = ? WHERE domain = ?'),
+    updateDomainHttpsStatus: db.prepare(
+      'UPDATE custom_domains SET https_status = ?, https_checked_at = ? WHERE domain = ?'
+    ),
+    deleteDomain: db.prepare('DELETE FROM custom_domains WHERE domain = ?'),
     // 会话管理
     insertSession: db.prepare(
       'INSERT INTO sessions (token_hash, pw_fingerprint, ip, ua, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)'
@@ -599,6 +782,14 @@ export function createApp(options = {}) {
   };
 
   stmts.purgeInvalidSessions.run(Date.now(), pwFingerprint);
+
+  // 自动将 PRIMARY_DOMAINS 写入受保护主域名列表，供 Caddy 按需签发 HTTPS 与后台域名管理使用
+  if (primaryDomainsList.length > 0) {
+    const seedNow = new Date().toISOString();
+    for (const primaryDomain of primaryDomainsList) {
+      stmts.upsertPrimaryDomain.run(primaryDomain, seedNow, seedNow);
+    }
+  }
 
   // 初始化数据库持久化独立 IP 去重盐值（容器重启或升级后同一 IP 依然不会重复计数，且防彩虹表反推原始访客 IP）
   let clickIpSaltRow = stmts.getSetting.get('click_ip_salt');
@@ -683,6 +874,7 @@ export function createApp(options = {}) {
       targets.findIndex((t) => t.url === url)
     );
     return {
+      domain: row.domain ? String(row.domain) : '*',
       slug: String(row.slug),
       url,
       targets,
@@ -698,6 +890,28 @@ export function createApp(options = {}) {
       updated_at: String(row.updated_at || ''),
       last_accessed_at: row.last_accessed_at ? String(row.last_accessed_at) : null,
     };
+  }
+
+  function listNormalizedDomains() {
+    const counts = new Map();
+    for (const r of stmts.groupLinkCountsByDomain.all()) {
+      counts.set(String(r.domain), Number(r.cnt) || 0);
+    }
+    return stmts.listDomains.all().map((row) => ({
+      domain: String(row.domain),
+      enabled: Number(row.enabled) === 0 ? 0 : 1,
+      is_primary: Number(row.is_primary) === 1 ? 1 : 0,
+      note: row.note ? String(row.note) : '',
+      https_status: row.https_status ? String(row.https_status) : 'pending',
+      https_checked_at: row.https_checked_at ? String(row.https_checked_at) : null,
+      created_at: String(row.created_at || ''),
+      route_count: counts.get(String(row.domain)) || 0,
+    }));
+  }
+
+  function formatAuditRouteTarget(domain, slug) {
+    const cleanSlug = slug === '@' ? '/' : '/' + slug;
+    return domain && domain !== '*' ? `${domain}${cleanSlug}` : slug;
   }
 
   // ==========================================================================
@@ -744,7 +958,7 @@ export function createApp(options = {}) {
     }
   }
 
-  async function runHealthPatrol({ targetSlug = null } = {}) {
+  async function runHealthPatrol({ targetDomain = null, targetSlug = null } = {}) {
     if (isClosed) return { checkedRoutes: 0, switchedRoutes: 0, unhealthyRoutes: 0 };
     if (!targetSlug && activePatrolPromise) {
       return activePatrolPromise;
@@ -752,7 +966,7 @@ export function createApp(options = {}) {
 
     const job = (async () => {
       const rows = targetSlug
-        ? [stmts.getBySlug.get(targetSlug)].filter(Boolean)
+        ? [stmts.getByKey.get(targetDomain || '*', targetSlug)].filter(Boolean)
         : stmts.listEnabled.all();
       const items = rows.map(normalizeRow).filter(Boolean);
       if (items.length === 0) {
@@ -826,6 +1040,7 @@ export function createApp(options = {}) {
         const writeInfo = stmts.updateHealthOptimistic.run(
           nextActiveUrl,
           JSON.stringify(nextTargets),
+          item.domain,
           item.slug,
           item.updated_at
         );
@@ -836,7 +1051,7 @@ export function createApp(options = {}) {
           const failReason = prevTargetObj ? prevTargetObj.last_status : '链接失效';
           writeAudit(
             'AUTO_FAILOVER',
-            item.slug,
+            formatAuditRouteTarget(item.domain, item.slug),
             `原链接失效 (${failReason})，已自动切换至备用 #${firstHealthyIdx + 1}: ${nextActiveUrl}`,
             null
           );
@@ -1073,6 +1288,8 @@ export function createApp(options = {}) {
     if (
       lower === adminClean ||
       lower.startsWith(adminClean + '/') ||
+      lower === '__internal' ||
+      lower.startsWith('__internal/') ||
       lower === 'healthz' ||
       lower === 'favicon.ico' ||
       lower === 'robots.txt'
@@ -1083,7 +1300,7 @@ export function createApp(options = {}) {
     return { ok: true, slug: clean };
   }
 
-  function validateTargetUrl(rawUrl, ctx, slug) {
+  function validateTargetUrl(rawUrl, ctx, slug, linkDomain = '*') {
     if (typeof rawUrl !== 'string') {
       return { ok: false, error: '目标跳转地址不能为空' };
     }
@@ -1106,23 +1323,34 @@ export function createApp(options = {}) {
       return { ok: false, error: '仅支持 http:// 或 https:// 协议的目标网址' };
     }
 
-    if (ctx && ctx.host) {
-      const reqHostname = ctx.parsedUrl.hostname.toLowerCase();
-      const targetHostname = parsed.hostname.toLowerCase();
-      const sameHost =
-        parsed.host.toLowerCase() === ctx.host.toLowerCase() ||
-        (reqHostname === targetHostname && (parsed.port === '' || parsed.port === ctx.parsedUrl.port));
-      if (sameHost) {
-        let targetSlug = '@';
-        try {
-          const decoded = decodeURIComponent(parsed.pathname).replace(/^\/+|\/+$/g, '');
-          targetSlug = decoded || '@';
-        } catch {
-          targetSlug = parsed.pathname.replace(/^\/+|\/+$/g, '') || '@';
-        }
-        if (targetSlug === slug) {
-          return { ok: false, error: '目标地址不能指向当前短链接自身，否则会造成无限循环跳转' };
-        }
+    const targetHostname = parsed.hostname.toLowerCase();
+    const selfHostnames = new Set();
+    if (linkDomain && linkDomain !== '*') {
+      selfHostnames.add(linkDomain.toLowerCase());
+    } else {
+      if (ctx && ctx.parsedUrl && ctx.parsedUrl.hostname) {
+        selfHostnames.add(ctx.parsedUrl.hostname.toLowerCase());
+      }
+      for (const dRow of stmts.listDomains.all()) {
+        if (dRow && dRow.domain) selfHostnames.add(String(dRow.domain).toLowerCase());
+      }
+    }
+
+    const reqPort = ctx && ctx.parsedUrl ? ctx.parsedUrl.port : '';
+    const sameHost =
+      (ctx && ctx.host && parsed.host.toLowerCase() === ctx.host.toLowerCase()) ||
+      (selfHostnames.has(targetHostname) && (parsed.port === '' || parsed.port === reqPort));
+
+    if (sameHost) {
+      let targetSlug = '@';
+      try {
+        const decoded = decodeURIComponent(parsed.pathname).replace(/^\/+|\/+$/g, '');
+        targetSlug = decoded || '@';
+      } catch {
+        targetSlug = parsed.pathname.replace(/^\/+|\/+$/g, '') || '@';
+      }
+      if (targetSlug === slug) {
+        return { ok: false, error: '目标地址不能指向当前短链接自身，否则会造成无限循环跳转' };
       }
     }
 
@@ -1132,7 +1360,7 @@ export function createApp(options = {}) {
   /**
    * 解析并校验单条或多条候选目标链接（支持 body.urls 数组、body.targets 数组，或 body.url 多行文本）
    */
-  function parseAndValidateCandidateTargets(body, ctx, slug, previousTargets = []) {
+  function parseAndValidateCandidateTargets(body, ctx, slug, previousTargets = [], linkDomain = '*') {
     let rawLines = [];
     if (Array.isArray(body.urls) && body.urls.length > 0) {
       rawLines = body.urls.map((u) => String(u || ''));
@@ -1170,7 +1398,7 @@ export function createApp(options = {}) {
         candidate = 'https://' + candidate;
       }
 
-      const check = validateTargetUrl(candidate, ctx, slug);
+      const check = validateTargetUrl(candidate, ctx, slug, linkDomain);
       if (!check.ok) {
         const prefix = cleanedLines.length > 1 ? `第 ${i + 1} 行` : '';
         return { ok: false, error: prefix + check.error };
@@ -1297,6 +1525,133 @@ export function createApp(options = {}) {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  // ==========================================================================
+  // Caddy On-Demand TLS (按需自动签发 HTTPS) 内部鉴权接口 & 域名检测器
+  // ==========================================================================
+
+  function handleInternalAllowDomain(req, res, ctx) {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Not Found');
+    }
+    if (!isTrustedProxyIp(ctx.socketIp)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Not Found');
+    }
+    if (internalAskToken) {
+      const provided = String(
+        ctx.parsedUrl.searchParams.get('token') || req.headers['x-internal-ask-token'] || ''
+      );
+      const expectedBuf = Buffer.from(internalAskToken, 'utf8');
+      const providedBuf = Buffer.from(provided, 'utf8');
+      if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Not Found');
+      }
+    }
+
+    const rawDomain = ctx.parsedUrl.searchParams.get('domain') || '';
+    const domainCheck = normalizeAndValidateDomain(rawDomain, { allowWildcard: false });
+    if (!domainCheck.ok) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end('denied');
+    }
+
+    const row = stmts.getDomain.get(domainCheck.domain);
+    if (row && Number(row.enabled) === 1) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end('ok');
+    }
+
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end('denied');
+  }
+
+  async function verifyCustomDomainHttps(domain) {
+    const checkedAt = new Date().toISOString();
+    if (customDomainVerifier) {
+      const mocked = await customDomainVerifier(domain);
+      const status = String((mocked && mocked.status) || 'error');
+      stmts.updateDomainHttpsStatus.run(status, checkedAt, domain);
+      return {
+        ok: status === 'active',
+        https_status: status,
+        https_checked_at: checkedAt,
+        resolvedIps: (mocked && mocked.resolvedIps) || [],
+        message: (mocked && mocked.message) || (status === 'active' ? 'HTTPS 证书验证通过' : 'HTTPS 检测未通过'),
+      };
+    }
+
+    let resolvedIps = [];
+    try {
+      const records = await dns.lookup(domain, { all: true });
+      resolvedIps = Array.from(new Set((records || []).map((r) => normalizeIp(r.address)).filter(Boolean)));
+    } catch {
+      stmts.updateDomainHttpsStatus.run('dns_missing', checkedAt, domain);
+      return {
+        ok: false,
+        https_status: 'dns_missing',
+        https_checked_at: checkedAt,
+        resolvedIps: [],
+        message: serverPublicIp
+          ? `未检测到 DNS 解析记录，请先将 ${domain} 的 A 记录指向 ${serverPublicIp} 后稍等 1 分钟再试`
+          : `未检测到 ${domain} 的 DNS 解析记录，请先在域名服务商处添加正确的 A 记录`,
+      };
+    }
+
+    if (resolvedIps.length === 0) {
+      stmts.updateDomainHttpsStatus.run('dns_missing', checkedAt, domain);
+      return {
+        ok: false,
+        https_status: 'dns_missing',
+        https_checked_at: checkedAt,
+        resolvedIps: [],
+        message: `未检测到 ${domain} 的 DNS 解析记录`,
+      };
+    }
+
+    try {
+      const res = await fetch(`https://${domain}/healthz`, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15000),
+        headers: {
+          'User-Agent': 'URL-Redirect-HTTPS-Verifier/1.0',
+        },
+      });
+      const text = await res.text().catch(() => '');
+      if (res.status === 200 && text.includes('"ok"')) {
+        stmts.updateDomainHttpsStatus.run('active', checkedAt, domain);
+        return {
+          ok: true,
+          https_status: 'active',
+          https_checked_at: checkedAt,
+          resolvedIps,
+          message: `HTTPS 证书有效且服务连通正常！(解析 IP: ${resolvedIps.join(', ')})`,
+        };
+      }
+      stmts.updateDomainHttpsStatus.run('error', checkedAt, domain);
+      return {
+        ok: false,
+        https_status: 'error',
+        https_checked_at: checkedAt,
+        resolvedIps,
+        message: `HTTPS 访问返回 HTTP ${res.status}（解析 IP: ${resolvedIps.join(', ')}），请确认域名已解析到本服务器${serverPublicIp ? ` (${serverPublicIp})` : ''}`,
+      };
+    } catch (err) {
+      stmts.updateDomainHttpsStatus.run('error', checkedAt, domain);
+      const reason = summarizeProbeError(err);
+      return {
+        ok: false,
+        https_status: 'error',
+        https_checked_at: checkedAt,
+        resolvedIps,
+        message: `HTTPS 签发或连接暂未就绪 (${reason})。请确认 DNS 已指向 ${serverPublicIp || '本服务器 IP'}（若套了 Cloudflare 代理请设 SSL 模式为「完全(严格)」）后重试`,
+      };
+    }
   }
 
   // ==========================================================================
@@ -1429,9 +1784,10 @@ export function createApp(options = {}) {
         return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildClearSessionCookies(ctx.isHttps) });
       }
 
-      // 查询全部短链接 + 健康巡检与安全态势汇总
+      // 查询全部短链接 + 健康巡检与安全态势汇总 + 自定义域名列表
       if (subPath === '/links' && method === 'GET') {
         const links = stmts.listAll.all().map(normalizeRow);
+        const domains = listNormalizedDomains();
         let totalClicks = 0;
         let activeCount = 0;
         let lockedCount = 0;
@@ -1459,6 +1815,8 @@ export function createApp(options = {}) {
 
         return sendJson(res, 200, {
           links,
+          domains,
+          serverPublicIp,
           stats: {
             totalLinks: links.length,
             activeLinks: activeCount,
@@ -1466,6 +1824,8 @@ export function createApp(options = {}) {
             totalClicks,
             failoverActiveCount,
             deadRouteCount,
+            totalDomains: domains.length,
+            activeDomains: domains.filter((d) => d.enabled === 1).length,
           },
           patrol: {
             intervalSec: getConfiguredPatrolIntervalSec(),
@@ -1482,16 +1842,115 @@ export function createApp(options = {}) {
         });
       }
 
+      // 自定义域名管理 API（配合 Caddy On-Demand TLS 自动签发与续期 HTTPS）
+      if (subPath === '/domains' && method === 'GET') {
+        return sendJson(res, 200, {
+          domains: listNormalizedDomains(),
+          serverPublicIp,
+          currentHost: ctx.parsedUrl.hostname.toLowerCase(),
+          onDemandTlsConfigured: Boolean(internalAskToken),
+        });
+      }
+
+      if (subPath === '/domains' && method === 'POST') {
+        const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
+        const check = normalizeAndValidateDomain(body.domain, { allowWildcard: false });
+        if (!check.ok) return sendJson(res, 400, { error: check.error });
+
+        const existing = stmts.getDomain.get(check.domain);
+        if (existing) {
+          return sendJson(res, 409, { error: `域名 "${check.domain}" 已存在于绑定列表中` });
+        }
+        const totalRow = stmts.countDomains.get();
+        if (Number(totalRow && totalRow.cnt) >= MAX_CUSTOM_DOMAINS) {
+          return sendJson(res, 400, { error: `最多支持同时绑定 ${MAX_CUSTOM_DOMAINS} 个自定义域名` });
+        }
+
+        const note = stripInvisibleChars(body.note || '').slice(0, 120);
+        const now = new Date().toISOString();
+        stmts.insertDomain.run(check.domain, note, now);
+        writeAudit('DOMAIN_ADD', check.domain, note ? `添加自定义域名 (${note})` : '添加自定义域名并授权自动 HTTPS', ctx);
+
+        const created = listNormalizedDomains().find((d) => d.domain === check.domain);
+        return sendJson(res, 201, { domain: created });
+      }
+
+      if (subPath === '/domains/toggle' && method === 'PATCH') {
+        const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
+        const check = normalizeAndValidateDomain(body.domain, { allowWildcard: false });
+        if (!check.ok) return sendJson(res, 400, { error: check.error });
+
+        const existing = stmts.getDomain.get(check.domain);
+        if (!existing) {
+          return sendJson(res, 404, { error: '未找到该自定义域名记录' });
+        }
+        const nextEnabled = body.enabled ? 1 : 0;
+        if (Number(existing.is_primary) === 1 && nextEnabled === 0) {
+          return sendJson(res, 400, { error: '主域名受保护，禁止停用（避免管理后台失联）' });
+        }
+
+        stmts.toggleDomainEnabled.run(nextEnabled, check.domain);
+        writeAudit('DOMAIN_TOGGLE', check.domain, nextEnabled ? '启用自定义域名及 HTTPS 授权' : '停用自定义域名', ctx);
+        const updated = listNormalizedDomains().find((d) => d.domain === check.domain);
+        return sendJson(res, 200, { domain: updated });
+      }
+
+      if (subPath === '/domains' && method === 'DELETE') {
+        const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
+        const check = normalizeAndValidateDomain(body.domain, { allowWildcard: false });
+        if (!check.ok) return sendJson(res, 400, { error: check.error });
+
+        const existing = stmts.getDomain.get(check.domain);
+        if (!existing) {
+          return sendJson(res, 404, { error: '未找到该自定义域名记录' });
+        }
+        if (Number(existing.is_primary) === 1) {
+          return sendJson(res, 400, { error: '主域名受保护，禁止删除' });
+        }
+        const routeRow = stmts.countLinksByDomain.get(check.domain);
+        const boundCount = Number(routeRow && routeRow.cnt) || 0;
+        if (boundCount > 0) {
+          return sendJson(res, 409, {
+            error: `该域名下仍有 ${boundCount} 条专属跳转规则，请先修改或删除这些规则后再删除域名`,
+          });
+        }
+
+        stmts.deleteDomain.run(check.domain);
+        writeAudit('DOMAIN_DELETE', check.domain, '删除自定义域名并撤回自动 HTTPS 签发授权', ctx);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (subPath === '/domains/verify' && method === 'POST') {
+        const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
+        const check = normalizeAndValidateDomain(body.domain, { allowWildcard: false });
+        if (!check.ok) return sendJson(res, 400, { error: check.error });
+
+        const existing = stmts.getDomain.get(check.domain);
+        if (!existing) {
+          return sendJson(res, 404, { error: '未找到该自定义域名记录，请先添加域名' });
+        }
+        if (Number(existing.enabled) === 0) {
+          return sendJson(res, 400, { error: '该域名当前处于停用状态，请先启用后再检测 HTTPS' });
+        }
+
+        const result = await verifyCustomDomainHttps(check.domain);
+        return sendJson(res, 200, result);
+      }
+
       // 手动立即触发全量或单条健康巡检
       if (subPath === '/health-check' && method === 'POST') {
         const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
         let targetSlug = null;
+        let targetDomain = null;
         if (body && body.slug) {
           const sc = normalizeAndValidateSlug(String(body.slug));
           if (!sc.ok) return sendJson(res, 400, { error: sc.error });
+          const dc = normalizeAndValidateDomain(body.domain, { allowWildcard: true });
+          if (!dc.ok) return sendJson(res, 400, { error: dc.error });
           targetSlug = sc.slug;
+          targetDomain = dc.domain;
         }
-        const summary = await runHealthPatrol({ targetSlug });
+        const summary = await runHealthPatrol({ targetDomain, targetSlug });
         return sendJson(res, 200, { ok: true, ...summary });
       }
 
@@ -1583,19 +2042,26 @@ export function createApp(options = {}) {
         return sendJson(res, 200, { ok: true });
       }
 
-      // 新建短链接（支持单条或多候选备用链接列表）
+      // 新建短链接（支持指定自定义域名或全部域名通用 *，支持多候选备用链接列表）
       if (subPath === '/links' && method === 'POST') {
         const body = await readJsonBody(req);
+        const domainCheck = normalizeAndValidateDomain(body.domain, { allowWildcard: true });
+        if (!domainCheck.ok) return sendJson(res, 400, { error: domainCheck.error });
+        if (domainCheck.domain !== '*' && !stmts.getDomain.get(domainCheck.domain)) {
+          return sendJson(res, 400, { error: `域名 "${domainCheck.domain}" 尚未绑定，请先在「域名与 HTTPS」中添加` });
+        }
+
         const slugCheck = normalizeAndValidateSlug(body.slug);
         if (!slugCheck.ok) return sendJson(res, 400, { error: slugCheck.error });
 
-        const targetsCheck = parseAndValidateCandidateTargets(body, ctx, slugCheck.slug, []);
+        const targetsCheck = parseAndValidateCandidateTargets(body, ctx, slugCheck.slug, [], domainCheck.domain);
         if (!targetsCheck.ok) return sendJson(res, 400, { error: targetsCheck.error });
 
-        const existing = normalizeRow(stmts.getBySlug.get(slugCheck.slug));
+        const existing = normalizeRow(stmts.getByKey.get(domainCheck.domain, slugCheck.slug));
         if (existing) {
+          const scopeText = domainCheck.domain === '*' ? '全部通用域名' : domainCheck.domain;
           return sendJson(res, 409, {
-            error: `路径 "${slugCheck.slug === '@' ? '/' : '/' + slugCheck.slug}" 已存在，请直接编辑该记录或更换路径`,
+            error: `[${scopeText}] 下路径 "${slugCheck.slug === '@' ? '/' : '/' + slugCheck.slug}" 已存在，请直接编辑该记录或更换路径`,
           });
         }
 
@@ -1609,6 +2075,7 @@ export function createApp(options = {}) {
         const wechatTip = body.wechat_tip ? 1 : 0;
 
         stmts.insert.run(
+          domainCheck.domain,
           slugCheck.slug,
           targetsCheck.activeUrl,
           targetsJson,
@@ -1624,10 +2091,10 @@ export function createApp(options = {}) {
           null
         );
 
-        const created = normalizeRow(stmts.getBySlug.get(slugCheck.slug));
+        const created = normalizeRow(stmts.getByKey.get(domainCheck.domain, slugCheck.slug));
         writeAudit(
           'LINK_CREATE',
-          created.slug,
+          formatAuditRouteTarget(created.domain, created.slug),
           `目标: ${created.url} (共 ${created.targets.length} 个候选链接, ${created.status_code})`,
           ctx
         );
@@ -1635,7 +2102,7 @@ export function createApp(options = {}) {
         // 若配置了多个备用链接且开启了自动巡检，保存后立即在后台异步触发一次探测（秒级剔除已失效的首链接）
         if (created.enabled && created.targets.length > 1 && getConfiguredPatrolIntervalSec() > 0) {
           setImmediate(() => {
-            runHealthPatrol({ targetSlug: created.slug }).catch(() => {});
+            runHealthPatrol({ targetDomain: created.domain, targetSlug: created.slug }).catch(() => {});
           });
         }
 
@@ -1645,11 +2112,17 @@ export function createApp(options = {}) {
       // 更新短链接
       if (subPath === '/links' && method === 'PUT') {
         const body = await readJsonBody(req);
+        const oldDomainCheck = normalizeAndValidateDomain(
+          body.old_domain !== undefined ? body.old_domain : body.domain,
+          { allowWildcard: true }
+        );
+        if (!oldDomainCheck.ok) return sendJson(res, 400, { error: oldDomainCheck.error });
+
         const rawOldSlug = stripInvisibleChars(body.old_slug ?? body.slug);
         const oldCheck = normalizeAndValidateSlug(rawOldSlug);
         const lookupOldSlug = oldCheck.ok ? oldCheck.slug : rawOldSlug.replace(/^\/+|\/+$/g, '');
 
-        const existing = normalizeRow(stmts.getBySlug.get(lookupOldSlug));
+        const existing = normalizeRow(stmts.getByKey.get(oldDomainCheck.domain, lookupOldSlug));
         if (!existing) {
           return sendJson(res, 404, { error: '未找到要修改的短链接记录' });
         }
@@ -1657,10 +2130,25 @@ export function createApp(options = {}) {
           return sendJson(res, 423, { error: '该链接已开启「防篡改锁定」，请先在列表中点击解锁后再修改' });
         }
 
+        const newDomainCheck = normalizeAndValidateDomain(
+          body.domain !== undefined ? body.domain : existing.domain,
+          { allowWildcard: true }
+        );
+        if (!newDomainCheck.ok) return sendJson(res, 400, { error: newDomainCheck.error });
+        if (newDomainCheck.domain !== '*' && !stmts.getDomain.get(newDomainCheck.domain)) {
+          return sendJson(res, 400, { error: `域名 "${newDomainCheck.domain}" 尚未绑定，请先在「域名与 HTTPS」中添加` });
+        }
+
         const newCheck = normalizeAndValidateSlug(body.slug);
         if (!newCheck.ok) return sendJson(res, 400, { error: newCheck.error });
 
-        const targetsCheck = parseAndValidateCandidateTargets(body, ctx, newCheck.slug, existing.targets);
+        const targetsCheck = parseAndValidateCandidateTargets(
+          body,
+          ctx,
+          newCheck.slug,
+          existing.targets,
+          newDomainCheck.domain
+        );
         if (!targetsCheck.ok) return sendJson(res, 400, { error: targetsCheck.error });
 
         const now = new Date().toISOString();
@@ -1686,16 +2174,18 @@ export function createApp(options = {}) {
         const nextNote = stripInvisibleChars(body.note || '').slice(0, 200);
         const targetsJson = JSON.stringify(targetsCheck.targets);
 
-        if (newCheck.slug !== existing.slug) {
-          const conflict = normalizeRow(stmts.getBySlug.get(newCheck.slug));
+        const keyChanged = newDomainCheck.domain !== existing.domain || newCheck.slug !== existing.slug;
+        if (keyChanged) {
+          const conflict = normalizeRow(stmts.getByKey.get(newDomainCheck.domain, newCheck.slug));
           if (conflict) {
             return sendJson(res, 409, {
-              error: `目标路径 "${newCheck.slug === '@' ? '/' : '/' + newCheck.slug}" 已被其他规则占用`,
+              error: `目标规则 "${formatAuditRouteTarget(newDomainCheck.domain, newCheck.slug)}" 已被其他规则占用`,
             });
           }
           db.exec('BEGIN');
           try {
             stmts.insert.run(
+              newDomainCheck.domain,
               newCheck.slug,
               targetsCheck.activeUrl,
               targetsJson,
@@ -1710,13 +2200,13 @@ export function createApp(options = {}) {
               now,
               nextLastAccessed
             );
-            stmts.remove.run(existing.slug);
+            stmts.remove.run(existing.domain, existing.slug);
             if (resetClicks) {
-              stmts.clearClickIpsBySlug.run(existing.slug);
-              stmts.clearClickIpsBySlug.run(newCheck.slug);
+              stmts.clearClickIpsByKey.run(existing.domain, existing.slug);
+              stmts.clearClickIpsByKey.run(newDomainCheck.domain, newCheck.slug);
             } else {
-              stmts.renameClickIpsSlug.run(newCheck.slug, existing.slug);
-              stmts.clearClickIpsBySlug.run(existing.slug);
+              stmts.renameClickIpsKey.run(newDomainCheck.domain, newCheck.slug, existing.domain, existing.slug);
+              stmts.clearClickIpsByKey.run(existing.domain, existing.slug);
             }
             db.exec('COMMIT');
           } catch (txErr) {
@@ -1724,7 +2214,7 @@ export function createApp(options = {}) {
             throw txErr;
           }
         } else {
-          stmts.updateSameSlug.run(
+          stmts.updateSameKey.run(
             targetsCheck.activeUrl,
             targetsJson,
             nextCode,
@@ -1736,15 +2226,17 @@ export function createApp(options = {}) {
             nextWechatTip,
             now,
             nextLastAccessed,
+            newDomainCheck.domain,
             newCheck.slug
           );
           if (resetClicks) {
-            stmts.clearClickIpsBySlug.run(newCheck.slug);
+            stmts.clearClickIpsByKey.run(newDomainCheck.domain, newCheck.slug);
           }
         }
 
-        const updated = normalizeRow(stmts.getBySlug.get(newCheck.slug));
+        const updated = normalizeRow(stmts.getByKey.get(newDomainCheck.domain, newCheck.slug));
         const diffParts = [];
+        if (existing.domain !== updated.domain) diffParts.push(`生效域名: ${existing.domain} -> ${updated.domain}`);
         if (existing.slug !== updated.slug) diffParts.push(`路径: ${existing.slug} -> ${updated.slug}`);
         if (existing.url !== updated.url) diffParts.push(`当前地址: ${existing.url} -> ${updated.url}`);
         if (existing.targets.length !== updated.targets.length) {
@@ -1752,11 +2244,16 @@ export function createApp(options = {}) {
         }
         if (existing.status_code !== nextCode) diffParts.push(`状态码: ${existing.status_code} -> ${nextCode}`);
         if (resetClicks) diffParts.push('清零点击统计');
-        writeAudit('LINK_UPDATE', updated.slug, diffParts.join(' | ') || '更新链接配置', ctx);
+        writeAudit(
+          'LINK_UPDATE',
+          formatAuditRouteTarget(updated.domain, updated.slug),
+          diffParts.join(' | ') || '更新链接配置',
+          ctx
+        );
 
         if (updated.enabled && updated.targets.length > 1 && getConfiguredPatrolIntervalSec() > 0) {
           setImmediate(() => {
-            runHealthPatrol({ targetSlug: updated.slug }).catch(() => {});
+            runHealthPatrol({ targetDomain: updated.domain, targetSlug: updated.slug }).catch(() => {});
           });
         }
 
@@ -1766,10 +2263,12 @@ export function createApp(options = {}) {
       // 快捷启停
       if (subPath === '/links/toggle' && method === 'PATCH') {
         const body = await readJsonBody(req);
+        const domainCheck = normalizeAndValidateDomain(body.domain, { allowWildcard: true });
+        if (!domainCheck.ok) return sendJson(res, 400, { error: domainCheck.error });
         const slugCheck = normalizeAndValidateSlug(body.slug);
         if (!slugCheck.ok) return sendJson(res, 400, { error: slugCheck.error });
 
-        const existing = normalizeRow(stmts.getBySlug.get(slugCheck.slug));
+        const existing = normalizeRow(stmts.getByKey.get(domainCheck.domain, slugCheck.slug));
         if (!existing) {
           return sendJson(res, 404, { error: '未找到对应的短链接记录' });
         }
@@ -1779,51 +2278,70 @@ export function createApp(options = {}) {
 
         const nextEnabled = body.enabled ? 1 : 0;
         const now = new Date().toISOString();
-        stmts.toggleEnabled.run(nextEnabled, now, slugCheck.slug);
-        writeAudit('LINK_TOGGLE', slugCheck.slug, nextEnabled ? '启用跳转' : '暂停跳转', ctx);
+        stmts.toggleEnabled.run(nextEnabled, now, domainCheck.domain, slugCheck.slug);
+        writeAudit(
+          'LINK_TOGGLE',
+          formatAuditRouteTarget(domainCheck.domain, slugCheck.slug),
+          nextEnabled ? '启用跳转' : '暂停跳转',
+          ctx
+        );
         return sendJson(res, 200, { link: { ...existing, enabled: nextEnabled, updated_at: now } });
       }
 
       // 单条链接防篡改加锁 / 解锁
       if (subPath === '/links/lock' && method === 'PATCH') {
         const body = await readJsonBody(req);
+        const domainCheck = normalizeAndValidateDomain(body.domain, { allowWildcard: true });
+        if (!domainCheck.ok) return sendJson(res, 400, { error: domainCheck.error });
         const slugCheck = normalizeAndValidateSlug(body.slug);
         if (!slugCheck.ok) return sendJson(res, 400, { error: slugCheck.error });
 
-        const existing = normalizeRow(stmts.getBySlug.get(slugCheck.slug));
+        const existing = normalizeRow(stmts.getByKey.get(domainCheck.domain, slugCheck.slug));
         if (!existing) {
           return sendJson(res, 404, { error: '未找到对应的短链接记录' });
         }
 
         const nextLocked = body.locked ? 1 : 0;
         const now = new Date().toISOString();
-        stmts.toggleLocked.run(nextLocked, now, slugCheck.slug);
-        writeAudit('LINK_LOCK', slugCheck.slug, nextLocked ? '开启防篡改锁' : '解除防篡改锁', ctx);
+        stmts.toggleLocked.run(nextLocked, now, domainCheck.domain, slugCheck.slug);
+        writeAudit(
+          'LINK_LOCK',
+          formatAuditRouteTarget(domainCheck.domain, slugCheck.slug),
+          nextLocked ? '开启防篡改锁' : '解除防篡改锁',
+          ctx
+        );
         return sendJson(res, 200, { link: { ...existing, locked: nextLocked, updated_at: now } });
       }
 
       // 删除短链接
       if (subPath === '/links' && method === 'DELETE') {
         const body = await readJsonBody(req);
+        const domainCheck = normalizeAndValidateDomain(body.domain, { allowWildcard: true });
+        if (!domainCheck.ok) return sendJson(res, 400, { error: domainCheck.error });
         const rawSlug = stripInvisibleChars(body.slug);
         const slugCheck = normalizeAndValidateSlug(rawSlug);
         const targetSlug = slugCheck.ok ? slugCheck.slug : rawSlug.replace(/^\/+|\/+$/g, '');
         if (!targetSlug) return sendJson(res, 400, { error: '请指定要删除的路径' });
 
-        const existing = normalizeRow(stmts.getBySlug.get(targetSlug));
+        const existing = normalizeRow(stmts.getByKey.get(domainCheck.domain, targetSlug));
         if (existing && existing.locked) {
           return sendJson(res, 423, { error: '该链接已开启「防篡改锁定」，禁止删除（如需删除请先解锁）' });
         }
 
-        stmts.remove.run(targetSlug);
-        stmts.clearClickIpsBySlug.run(targetSlug);
+        stmts.remove.run(domainCheck.domain, targetSlug);
+        stmts.clearClickIpsByKey.run(domainCheck.domain, targetSlug);
         if (existing) {
-          writeAudit('LINK_DELETE', targetSlug, `已删除 (原目标: ${existing.url})`, ctx);
+          writeAudit(
+            'LINK_DELETE',
+            formatAuditRouteTarget(domainCheck.domain, targetSlug),
+            `已删除 (原目标: ${existing.url})`,
+            ctx
+          );
         }
         return sendJson(res, 200, { ok: true });
       }
 
-      // 批量导入 JSON（兼容带 targets 备用池的新备份格式与单 url 旧格式）
+      // 批量导入 JSON（兼容带 targets 备用池及 domain 字段的新备份格式与单 url 旧格式）
       if (subPath === '/import' && method === 'POST') {
         const body = await readJsonBody(req);
         const list = Array.isArray(body.links) ? body.links : [];
@@ -1845,12 +2363,17 @@ export function createApp(options = {}) {
               skipped += 1;
               continue;
             }
+            const dc = normalizeAndValidateDomain(raw.domain, { allowWildcard: true });
+            if (!dc.ok || (dc.domain !== '*' && !stmts.getDomain.get(dc.domain))) {
+              skipped += 1;
+              continue;
+            }
             const sc = normalizeAndValidateSlug(String(raw.slug || ''));
             if (!sc.ok) {
               skipped += 1;
               continue;
             }
-            const tc = parseAndValidateCandidateTargets(raw, ctx, sc.slug, []);
+            const tc = parseAndValidateCandidateTargets(raw, ctx, sc.slug, [], dc.domain);
             if (!tc.ok) {
               skipped += 1;
               continue;
@@ -1866,6 +2389,7 @@ export function createApp(options = {}) {
               : null;
 
             const info = stmts.upsertImport.run(
+              dc.domain,
               sc.slug,
               tc.activeUrl,
               JSON.stringify(tc.targets),
@@ -2238,6 +2762,7 @@ export function createApp(options = {}) {
     .tag-safe { background: var(--success-bg); color: #15803d; font-size: 11px; padding: 1px 7px; }
     .tag-failover { background: #fef9c3; color: #854d0e; border: 1px solid #fde047; font-size: 11px; padding: 1px 7px; }
     .tag-dead { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; font-size: 11px; padding: 1px 7px; }
+    .tag-domain { background: #f3e8ff; color: #7e22ce; border: 1px solid #e9d5ff; font-size: 11px; padding: 1px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .clicks-num { font-weight: 700; font-size: 14px; }
     .time-sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
 
@@ -2289,13 +2814,55 @@ export function createApp(options = {}) {
       box-shadow: 0 20px 45px rgba(15, 23, 42, 0.18);
     }
     .modal-lg { max-width: 760px; }
+    dialog.native-dialog {
+      border: none;
+      margin: auto;
+      padding: 24px;
+      color: var(--text);
+    }
+    dialog.native-dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog.native-dialog::backdrop {
+      background: rgba(15, 23, 42, 0.45);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
     .modal-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
       margin-bottom: 18px;
     }
-    .modal-header h3 { font-size: 18px; }
+    .modal-header h3, .modal-header h1 { font-size: 18px; font-weight: 700; }
+    .domain-list {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fff;
+      overflow: hidden;
+    }
+    .domain-item {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .domain-item:last-child { border-bottom: none; }
+    .domain-item-main { min-width: 220px; flex: 1; }
+    .domain-item-host {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 14px;
+    }
+    .domain-item-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .domain-item-ops { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .form-group { margin-bottom: 16px; }
     .form-label {
       display: flex;
@@ -2409,6 +2976,7 @@ export function createApp(options = {}) {
       <span id="domainBadge" class="domain-pill"></span>
     </div>
     <div id="navActions" class="nav-actions hidden">
+      <button id="domainsBtn" class="btn btn-outline btn-sm" type="button">域名与 HTTPS</button>
       <button id="securityBtn" class="btn btn-outline btn-sm" type="button">安全与日志</button>
       <button id="exportBtn" class="btn btn-outline btn-sm" type="button">导出备份</button>
       <button id="importBtn" class="btn btn-outline btn-sm" type="button">导入</button>
@@ -2472,13 +3040,18 @@ export function createApp(options = {}) {
     <div class="toolbar">
       <div class="toolbar-left">
         <div class="search-box">
-          <input id="searchInput" type="search" class="input" placeholder="搜索路径、目标网址或备注..." />
+          <input id="searchInput" type="search" class="input" placeholder="搜索路径、域名、目标网址或备注..." />
         </div>
-        <select id="healthFilterSelect" class="select" style="width: auto; min-width: 150px;">
+        <select id="domainFilterSelect" class="select" style="width: auto; min-width: 145px;">
+          <option value="all">全部生效域名</option>
+          <option value="*">全部通用 (*)</option>
+        </select>
+        <select id="healthFilterSelect" class="select" style="width: auto; min-width: 145px;">
           <option value="all">全部健康状态</option>
           <option value="abnormal">仅看失效 / 已切备用</option>
           <option value="multi">仅看多备用池路由</option>
         </select>
+        <select id="copyDomainSelect" class="select hidden" title="选择复制通用短链时使用的自定义域名" style="width: auto; min-width: 170px;"></select>
       </div>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <button id="checkAllHealthBtn" class="btn btn-outline" type="button">立即检测存活</button>
@@ -2518,6 +3091,18 @@ export function createApp(options = {}) {
       </div>
       <form id="linkForm">
         <input id="editOldSlug" type="hidden" />
+        <input id="editOldDomain" type="hidden" />
+
+        <div class="form-group">
+          <div class="form-label">
+            <label for="domainSelect">生效域名</label>
+            <button id="manageDomainsShortcutBtn" type="button" class="link-btn">+ 添加自定义 HTTPS 域名</button>
+          </div>
+          <select id="domainSelect" class="select">
+            <option value="*">全部已绑定域名通用 (*)</option>
+          </select>
+          <div class="form-hint">选择「全部通用 (*)」则所有已绑定域名访问该路径都生效；也可指定某个自定义域名独立跳转不同地址。</div>
+        </div>
 
         <div class="form-group">
           <div class="form-label">
@@ -2654,6 +3239,36 @@ export function createApp(options = {}) {
     </div>
   </div>
 
+  <!-- 自定义域名与自动 HTTPS 证书管理原生弹窗 -->
+  <dialog id="domainsModal" class="native-dialog modal modal-lg" aria-labelledby="domainsModalTitle" closedby="any">
+    <div class="modal-header">
+      <h1 id="domainsModalTitle">自定义域名与自动 HTTPS 管理</h1>
+      <button id="closeDomainsModalBtn" class="btn btn-outline btn-sm" type="button" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="sec-box">
+      <div style="font-weight: 700; font-size: 14px; margin-bottom: 6px;">如何绑定新域名并自动开启 HTTPS？</div>
+      <div style="font-size: 12px; color: #334155; line-height: 1.7;">
+        1. 在你的域名服务商（Cloudflare / 阿里云 / 腾讯云等）添加一条 <strong>A 记录</strong> 指向本服务器 IP：
+        <code id="serverIpDisplay">本服务器公网 IP</code>
+        <button id="copyServerIpBtn" type="button" class="link-btn hidden" style="margin-left: 6px;">复制 IP</button><br />
+        2. 在下方输入你的域名点击「添加域名」（系统将仅允许已添加域名自动签发证书，拦截陌生域名和 IP 直连扫描）。<br />
+        3. 点击列表中的 <strong>「检测 / 签发 HTTPS」</strong>，服务器将自动申请受信任的免费 SSL 证书并永久自动续期（若开启 Cloudflare 代理请设 SSL 模式为「完全(严格) Full (Strict)」）。
+      </div>
+    </div>
+
+    <form id="addDomainForm" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px;">
+      <input id="newDomainInput" type="text" class="input" style="flex: 2; min-width: 200px;" placeholder="输入新域名，例如 go.yourdomain.com" required autofocus />
+      <input id="newDomainNoteInput" type="text" class="input" style="flex: 1; min-width: 140px;" placeholder="备注（选填）" maxlength="120" />
+      <button id="addDomainSubmitBtn" type="submit" class="btn btn-primary">+ 添加域名</button>
+    </form>
+
+    <div>
+      <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">已绑定域名列表（自动支持 HTTPS）</div>
+      <div id="domainsListWrap" class="domain-list"></div>
+    </div>
+  </dialog>
+
   <div id="toastEl" class="toast hidden"></div>
 
   <script nonce="${nonce}">
@@ -2662,12 +3277,30 @@ export function createApp(options = {}) {
       var LF = String.fromCharCode(10);
       var origin = window.location.origin;
       var allLinks = [];
+      var allDomains = [];
+      var serverPublicIp = '';
+      var selectedCopyDomain = '';
       var currentPatrolInterval = 180;
       var toastTimer = null;
       var sessionRequiresTotp = false;
 
       document.getElementById('domainBadge').textContent = window.location.host;
       document.getElementById('slugOriginPrefix').textContent = origin + '/';
+
+      // Safari 等暂不支持 dialog[closedby="any"] 时的原生轻量回退
+      if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+        var isOutsideDialog = function (e, dlg) {
+          var r = dlg.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        document.querySelectorAll('dialog[closedby="any"]').forEach(function (dlg) {
+          var pressedOutside = false;
+          dlg.addEventListener('pointerdown', function (e) { pressedOutside = isOutsideDialog(e, dlg); });
+          dlg.addEventListener('pointerup', function (e) {
+            if (pressedOutside && isOutsideDialog(e, dlg)) dlg.close();
+          });
+        });
+      }
 
       function showToast(msg, isError) {
         var el = document.getElementById('toastEl');
@@ -2718,10 +3351,98 @@ export function createApp(options = {}) {
         return rel ? (rel + ' (' + full + ')') : full;
       }
 
-      function getFullShortUrl(slug) {
-        if (slug === '@') return origin + '/';
+      function getEffectiveOriginForLink(item) {
+        if (item && item.domain && item.domain !== '*') {
+          if (item.domain.toLowerCase() === window.location.hostname.toLowerCase()) {
+            return origin;
+          }
+          return 'https://' + item.domain;
+        }
+        if (selectedCopyDomain) {
+          if (selectedCopyDomain.toLowerCase() === window.location.hostname.toLowerCase()) {
+            return origin;
+          }
+          return 'https://' + selectedCopyDomain;
+        }
+        return origin;
+      }
+
+      function getFullShortUrl(slug, item) {
+        var base = getEffectiveOriginForLink(item);
+        if (slug === '@') return base + '/';
         var encoded = slug.split('/').map(function (seg) { return encodeURIComponent(seg); }).join('/');
-        return origin + '/' + encoded;
+        return base + '/' + encoded;
+      }
+
+      function updateSlugPrefixPreview() {
+        var chosen = document.getElementById('domainSelect').value;
+        var prefixEl = document.getElementById('slugOriginPrefix');
+        if (chosen && chosen !== '*') {
+          prefixEl.textContent = (chosen.toLowerCase() === window.location.hostname.toLowerCase() ? origin : ('https://' + chosen)) + '/';
+        } else {
+          prefixEl.textContent = getEffectiveOriginForLink(null) + '/';
+        }
+      }
+
+      function syncDomainControls() {
+        var activeDomains = allDomains.filter(function (d) { return d.enabled; });
+
+        var filterSel = document.getElementById('domainFilterSelect');
+        var prevFilter = filterSel.value || 'all';
+        filterSel.innerHTML = '';
+        var optAll = document.createElement('option');
+        optAll.value = 'all';
+        optAll.textContent = '全部生效域名';
+        filterSel.appendChild(optAll);
+        var optStar = document.createElement('option');
+        optStar.value = '*';
+        optStar.textContent = '通用规则 (*)';
+        filterSel.appendChild(optStar);
+        allDomains.forEach(function (d) {
+          var o = document.createElement('option');
+          o.value = d.domain;
+          o.textContent = d.domain + (d.enabled ? '' : ' (已停用)');
+          filterSel.appendChild(o);
+        });
+        filterSel.value = Array.from(filterSel.options).some(function (o) { return o.value === prevFilter; }) ? prevFilter : 'all';
+
+        var copySel = document.getElementById('copyDomainSelect');
+        if (activeDomains.length >= 2) {
+          copySel.classList.remove('hidden');
+          var prevCopy = selectedCopyDomain || window.location.hostname.toLowerCase();
+          copySel.innerHTML = '';
+          activeDomains.forEach(function (d) {
+            var o = document.createElement('option');
+            o.value = d.domain;
+            o.textContent = '复制域名: ' + d.domain;
+            copySel.appendChild(o);
+          });
+          if (activeDomains.some(function (d) { return d.domain === prevCopy; })) {
+            selectedCopyDomain = prevCopy;
+          } else {
+            selectedCopyDomain = activeDomains[0].domain;
+          }
+          copySel.value = selectedCopyDomain;
+        } else {
+          copySel.classList.add('hidden');
+          selectedCopyDomain = activeDomains.length === 1 ? activeDomains[0].domain : '';
+        }
+
+        var domainSel = document.getElementById('domainSelect');
+        var prevModalDomain = domainSel.value || '*';
+        domainSel.innerHTML = '';
+        var mOptStar = document.createElement('option');
+        mOptStar.value = '*';
+        mOptStar.textContent = '全部已绑定域名通用 (*)';
+        domainSel.appendChild(mOptStar);
+        allDomains.forEach(function (d) {
+          var o = document.createElement('option');
+          o.value = d.domain;
+          o.textContent = '仅限 https://' + d.domain + (d.enabled ? '' : ' (已停用)');
+          domainSel.appendChild(o);
+        });
+        domainSel.value = Array.from(domainSel.options).some(function (o) { return o.value === prevModalDomain; }) ? prevModalDomain : '*';
+        updateSlugPrefixPreview();
       }
 
       function readableUrl(u) {
@@ -2771,13 +3492,18 @@ export function createApp(options = {}) {
       function renderTable() {
         var keyword = document.getElementById('searchInput').value.trim().toLowerCase();
         var filterMode = document.getElementById('healthFilterSelect').value;
+        var domainFilter = document.getElementById('domainFilterSelect').value;
 
         var filtered = allLinks.filter(function (item) {
+          var itemDomain = item.domain || '*';
+          if (domainFilter !== 'all' && itemDomain !== domainFilter) return false;
+
           var h = summarizeRouteHealth(item);
           if (filterMode === 'abnormal' && !h.hasAbnormal) return false;
           if (filterMode === 'multi' && h.total <= 1) return false;
 
           if (!keyword) return true;
+          if (itemDomain.toLowerCase().indexOf(keyword) !== -1) return true;
           if (item.slug.toLowerCase().indexOf(keyword) !== -1) return true;
           if ((item.note || '').toLowerCase().indexOf(keyword) !== -1) return true;
           for (var i = 0; i < (item.targets || []).length; i++) {
@@ -2809,9 +3535,16 @@ export function createApp(options = {}) {
           var tdSlug = document.createElement('td');
           var slugWrap = document.createElement('div');
           slugWrap.className = 'slug-cell';
+          if (item.domain && item.domain !== '*') {
+            var domTag = document.createElement('span');
+            domTag.className = 'tag tag-domain';
+            domTag.textContent = item.domain;
+            domTag.title = '仅对自定义域名 https://' + item.domain + ' 生效';
+            slugWrap.appendChild(domTag);
+          }
           var a = document.createElement('a');
           a.className = 'slug-link';
-          a.href = getFullShortUrl(item.slug);
+          a.href = getFullShortUrl(item.slug, item);
           a.target = '_blank';
           a.rel = 'noopener noreferrer';
           a.textContent = item.slug === '@' ? '/ (域名首页)' : ('/' + item.slug);
@@ -2831,7 +3564,7 @@ export function createApp(options = {}) {
           copyBtn.style.fontSize = '12px';
           copyBtn.textContent = '复制';
           copyBtn.onclick = function () {
-            var fullUrl = getFullShortUrl(item.slug);
+            var fullUrl = getFullShortUrl(item.slug, item);
             if (navigator.clipboard && navigator.clipboard.writeText) {
               navigator.clipboard.writeText(fullUrl).then(function () {
                 showToast('已复制: ' + fullUrl);
@@ -2922,7 +3655,7 @@ export function createApp(options = {}) {
             try {
               await apiFetch('/links/toggle', {
                 method: 'PATCH',
-                body: { slug: item.slug, enabled: chk.checked }
+                body: { domain: item.domain || '*', slug: item.slug, enabled: chk.checked }
               });
               showToast(chk.checked ? '已启用跳转' : '已暂停该跳转');
               await loadLinks();
@@ -2953,7 +3686,7 @@ export function createApp(options = {}) {
             try {
               var res = await apiFetch('/health-check', {
                 method: 'POST',
-                body: { slug: item.slug }
+                body: { domain: item.domain || '*', slug: item.slug }
               });
               showToast(
                 res.switchedRoutes > 0
@@ -2978,7 +3711,7 @@ export function createApp(options = {}) {
             try {
               await apiFetch('/links/lock', {
                 method: 'PATCH',
-                body: { slug: item.slug, locked: !item.locked }
+                body: { domain: item.domain || '*', slug: item.slug, locked: !item.locked }
               });
               showToast(item.locked ? '已解除锁定，现在可以编辑' : '已开启防篡改锁定');
               await loadLinks();
@@ -3001,12 +3734,13 @@ export function createApp(options = {}) {
           delBtn.textContent = '删除';
           delBtn.disabled = Boolean(item.locked);
           delBtn.onclick = async function () {
-            var label = item.slug === '@' ? '域名首页 (/)' : ('/' + item.slug);
+            var pathText = item.slug === '@' ? '域名首页 (/)' : ('/' + item.slug);
+            var label = item.domain && item.domain !== '*' ? (item.domain + pathText) : pathText;
             if (!window.confirm('确定要删除跳转规则 "' + label + '" 吗？')) return;
             try {
               await apiFetch('/links', {
                 method: 'DELETE',
-                body: { slug: item.slug }
+                body: { domain: item.domain || '*', slug: item.slug }
               });
               showToast('已删除规则 ' + label);
               await loadLinks();
@@ -3034,9 +3768,15 @@ export function createApp(options = {}) {
         try {
           var data = await apiFetch('/links');
           allLinks = data.links || [];
+          allDomains = data.domains || [];
+          serverPublicIp = data.serverPublicIp || '';
+          syncDomainControls();
           document.getElementById('statTotalLinks').textContent = data.stats.totalLinks.toLocaleString();
+          var domainSuffix = data.stats.totalDomains > 0
+            ? (' · ' + data.stats.activeDomains + ' 个 HTTPS 域名')
+            : '';
           document.getElementById('statActiveLinks').textContent =
-            '启用中 ' + data.stats.activeLinks + ' 条 · 已加锁 ' + (data.stats.lockedLinks || 0) + ' 条';
+            '启用中 ' + data.stats.activeLinks + ' 条 · 已加锁 ' + (data.stats.lockedLinks || 0) + ' 条' + domainSuffix;
           document.getElementById('statTotalClicks').textContent = data.stats.totalClicks.toLocaleString();
 
           if (data.patrol) {
@@ -3104,7 +3844,13 @@ export function createApp(options = {}) {
         var isEdit = Boolean(editItem);
         document.getElementById('modalTitle').textContent = isEdit ? '编辑跳转规则与备用池' : '新建自定义跳转';
         document.getElementById('editOldSlug').value = isEdit ? editItem.slug : '';
+        document.getElementById('editOldDomain').value = isEdit ? (editItem.domain || '*') : '';
         document.getElementById('slugInput').value = isEdit ? editItem.slug : '';
+
+        syncDomainControls();
+        var domainSel = document.getElementById('domainSelect');
+        domainSel.value = isEdit ? (editItem.domain || '*') : '*';
+        updateSlugPrefixPreview();
 
         var healthBox = document.getElementById('editTargetsHealthBox');
         healthBox.innerHTML = '';
@@ -3167,12 +3913,189 @@ export function createApp(options = {}) {
       function closeModal() {
         document.getElementById('linkModal').classList.add('hidden');
         document.getElementById('securityModal').classList.add('hidden');
+        var dlg = document.getElementById('domainsModal');
+        if (dlg && dlg.open) dlg.close();
+      }
+
+      function renderDomainsList() {
+        var wrap = document.getElementById('domainsListWrap');
+        wrap.innerHTML = '';
+        if (!allDomains || allDomains.length === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'domain-item';
+          empty.style.color = '#64748b';
+          empty.textContent = '暂未添加自定义域名，请在上方输入框添加你的第一个域名。';
+          wrap.appendChild(empty);
+          return;
+        }
+
+        allDomains.forEach(function (d) {
+          var row = document.createElement('div');
+          row.className = 'domain-item';
+          if (!d.enabled) row.style.opacity = '0.6';
+
+          var main = document.createElement('div');
+          main.className = 'domain-item-main';
+
+          var hostLine = document.createElement('div');
+          hostLine.className = 'domain-item-host';
+          var hostLink = document.createElement('a');
+          hostLink.href = 'https://' + d.domain + '/';
+          hostLink.target = '_blank';
+          hostLink.rel = 'noopener noreferrer';
+          hostLink.style.color = '#0f172a';
+          hostLink.style.textDecoration = 'none';
+          hostLink.textContent = 'https://' + d.domain;
+          hostLine.appendChild(hostLink);
+
+          if (d.is_primary) {
+            var pTag = document.createElement('span');
+            pTag.className = 'tag tag-302';
+            pTag.textContent = '主域名';
+            hostLine.appendChild(pTag);
+          }
+
+          var stTag = document.createElement('span');
+          if (!d.enabled) {
+            stTag.className = 'tag tag-dead';
+            stTag.textContent = '已停用';
+          } else if (d.https_status === 'active') {
+            stTag.className = 'tag tag-safe';
+            stTag.textContent = 'HTTPS 有效';
+          } else if (d.https_status === 'dns_missing') {
+            stTag.className = 'tag tag-dead';
+            stTag.textContent = 'DNS 未解析';
+          } else if (d.https_status === 'error') {
+            stTag.className = 'tag tag-dead';
+            stTag.textContent = 'HTTPS 未就绪';
+          } else {
+            stTag.className = 'tag tag-failover';
+            stTag.textContent = '待检测 / 首次访问自动签发';
+          }
+          hostLine.appendChild(stTag);
+          main.appendChild(hostLine);
+
+          var meta = document.createElement('div');
+          meta.className = 'domain-item-meta';
+          var parts = [];
+          if (d.note) parts.push(d.note);
+          parts.push('专属路由 ' + (d.route_count || 0) + ' 条');
+          if (d.https_checked_at) parts.push('上次检测: ' + formatTime(d.https_checked_at));
+          meta.textContent = parts.join(' · ');
+          main.appendChild(meta);
+
+          var ops = document.createElement('div');
+          ops.className = 'domain-item-ops';
+
+          var verifyBtn = document.createElement('button');
+          verifyBtn.type = 'button';
+          verifyBtn.className = 'btn btn-outline btn-sm';
+          verifyBtn.textContent = '检测 / 签发 HTTPS';
+          verifyBtn.disabled = !d.enabled;
+          verifyBtn.onclick = async function () {
+            verifyBtn.disabled = true;
+            verifyBtn.textContent = '检测签发中...';
+            try {
+              var res = await apiFetch('/domains/verify', {
+                method: 'POST',
+                body: { domain: d.domain }
+              });
+              showToast(res.message, !res.ok);
+              await loadDomainsOnly();
+              await loadLinks();
+            } catch (err) {
+              showToast(err.message, true);
+            } finally {
+              verifyBtn.disabled = !d.enabled;
+              verifyBtn.textContent = '检测 / 签发 HTTPS';
+            }
+          };
+          ops.appendChild(verifyBtn);
+
+          if (!d.is_primary) {
+            var toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'btn btn-outline btn-sm';
+            toggleBtn.textContent = d.enabled ? '停用' : '启用';
+            toggleBtn.onclick = async function () {
+              try {
+                await apiFetch('/domains/toggle', {
+                  method: 'PATCH',
+                  body: { domain: d.domain, enabled: !d.enabled }
+                });
+                showToast(d.enabled ? ('已停用域名 ' + d.domain) : ('已启用域名 ' + d.domain));
+                await loadDomainsOnly();
+                await loadLinks();
+              } catch (err) {
+                showToast(err.message, true);
+              }
+            };
+            ops.appendChild(toggleBtn);
+
+            var delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn btn-danger-ghost btn-sm';
+            delBtn.textContent = '删除';
+            delBtn.onclick = async function () {
+              if (!window.confirm('确定要删除自定义域名 "' + d.domain + '" 吗？删除后将停止为该域名签发 HTTPS 证书。')) return;
+              try {
+                await apiFetch('/domains', {
+                  method: 'DELETE',
+                  body: { domain: d.domain }
+                });
+                showToast('已删除域名 ' + d.domain);
+                await loadDomainsOnly();
+                await loadLinks();
+              } catch (err) {
+                showToast(err.message, true);
+              }
+            };
+            ops.appendChild(delBtn);
+          }
+
+          row.appendChild(main);
+          row.appendChild(ops);
+          wrap.appendChild(row);
+        });
+      }
+
+      async function loadDomainsOnly() {
+        var data = await apiFetch('/domains');
+        allDomains = data.domains || [];
+        serverPublicIp = data.serverPublicIp || '';
+        var ipEl = document.getElementById('serverIpDisplay');
+        var copyIpBtn = document.getElementById('copyServerIpBtn');
+        if (serverPublicIp) {
+          ipEl.textContent = serverPublicIp;
+          copyIpBtn.classList.remove('hidden');
+        } else {
+          ipEl.textContent = '你的服务器公网 IP';
+          copyIpBtn.classList.add('hidden');
+        }
+        renderDomainsList();
+      }
+
+      async function openDomainsModal() {
+        var dlg = document.getElementById('domainsModal');
+        document.getElementById('linkModal').classList.add('hidden');
+        document.getElementById('securityModal').classList.add('hidden');
+        if (!dlg.open) {
+          dlg.showModal();
+        }
+        try {
+          await loadDomainsOnly();
+        } catch (err) {
+          showToast(err.message, true);
+        }
       }
 
       function actionLabel(act) {
         var map = {
           AUTO_FAILOVER: '⚡ 失效自动切换备用链接',
           PATROL_CONFIG: '修改自动巡检频率',
+          DOMAIN_ADD: '添加自定义 HTTPS 域名',
+          DOMAIN_TOGGLE: '启停自定义域名',
+          DOMAIN_DELETE: '删除自定义域名',
           LOGIN_SUCCESS: '登录成功',
           LOGIN_FAILED: '登录失败拦截',
           LOGOUT: '退出登录',
@@ -3332,6 +4255,45 @@ export function createApp(options = {}) {
         showToast('已注销全部登录设备');
       };
 
+      document.getElementById('domainsBtn').onclick = openDomainsModal;
+      document.getElementById('manageDomainsShortcutBtn').onclick = openDomainsModal;
+      document.getElementById('closeDomainsModalBtn').onclick = function () {
+        var dlg = document.getElementById('domainsModal');
+        if (dlg && dlg.open) dlg.close();
+      };
+      document.getElementById('copyServerIpBtn').onclick = function () {
+        if (!serverPublicIp) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(serverPublicIp).then(function () {
+            showToast('已复制服务器 IP: ' + serverPublicIp);
+          });
+        } else {
+          window.prompt('请复制服务器 IP:', serverPublicIp);
+        }
+      };
+      document.getElementById('addDomainForm').onsubmit = async function (e) {
+        e.preventDefault();
+        var domainVal = document.getElementById('newDomainInput').value.trim();
+        var noteVal = document.getElementById('newDomainNoteInput').value.trim();
+        var btn = document.getElementById('addDomainSubmitBtn');
+        btn.disabled = true;
+        try {
+          await apiFetch('/domains', {
+            method: 'POST',
+            body: { domain: domainVal, note: noteVal }
+          });
+          document.getElementById('newDomainInput').value = '';
+          document.getElementById('newDomainNoteInput').value = '';
+          showToast('域名添加成功！配置好 A 记录后点击「检测 / 签发 HTTPS」即可自动生效');
+          await loadDomainsOnly();
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
       document.getElementById('securityBtn').onclick = openSecurityModal;
       document.getElementById('securityStatCard').onclick = openSecurityModal;
       document.getElementById('closeSecurityModalBtn').onclick = closeModal;
@@ -3414,7 +4376,14 @@ export function createApp(options = {}) {
       });
       document.getElementById('refreshBtn').onclick = function () { loadLinks(); };
       document.getElementById('searchInput').oninput = renderTable;
+      document.getElementById('domainFilterSelect').onchange = renderTable;
       document.getElementById('healthFilterSelect').onchange = renderTable;
+      document.getElementById('copyDomainSelect').onchange = function () {
+        selectedCopyDomain = document.getElementById('copyDomainSelect').value;
+        updateSlugPrefixPreview();
+        renderTable();
+      };
+      document.getElementById('domainSelect').onchange = updateSlugPrefixPreview;
 
       document.getElementById('randomSlugBtn').onclick = function () {
         var chars = 'abcdefghijkmnpqrstuvwxyz23456789';
@@ -3428,6 +4397,8 @@ export function createApp(options = {}) {
       document.getElementById('linkForm').onsubmit = async function (e) {
         e.preventDefault();
         var oldSlug = document.getElementById('editOldSlug').value;
+        var oldDomain = document.getElementById('editOldDomain').value;
+        var domain = document.getElementById('domainSelect').value || '*';
         var slug = document.getElementById('slugInput').value.trim();
         var lines = document.getElementById('urlInput').value
           .split(LF)
@@ -3435,6 +4406,7 @@ export function createApp(options = {}) {
           .filter(Boolean);
 
         var payload = {
+          domain: domain,
           slug: slug,
           urls: lines,
           status_code: Number(document.getElementById('statusCodeSelect').value),
@@ -3448,6 +4420,7 @@ export function createApp(options = {}) {
         try {
           if (oldSlug) {
             payload.old_slug = oldSlug;
+            payload.old_domain = oldDomain || '*';
             payload.reset_clicks = document.getElementById('resetClicksCheckbox').checked;
             await apiFetch('/links', { method: 'PUT', body: payload });
             showToast(lines.length > 1 ? '已保存（后台正自动核验主备链接存活）' : '跳转规则已更新');
@@ -3849,15 +4822,15 @@ export function createApp(options = {}) {
     res.end(html);
   }
 
-  function recordUniqueIpClick(slug, clientIp) {
+  function recordUniqueIpClick(domain, slug, clientIp) {
     try {
       const nowIso = new Date().toISOString();
       const ipHash = hashClickIp(clientIp);
-      const dedupInfo = stmts.insertClickIp.run(slug, ipHash);
+      const dedupInfo = stmts.insertClickIp.run(domain, slug, ipHash);
       if (Number(dedupInfo.changes) > 0) {
-        stmts.recordClick.run(nowIso, slug);
+        stmts.recordClick.run(nowIso, domain, slug);
       } else {
-        stmts.touchLastAccessed.run(nowIso, slug);
+        stmts.touchLastAccessed.run(nowIso, domain, slug);
       }
     } catch (err) {
       console.error('Failed to record click:', err);
@@ -3873,6 +4846,10 @@ export function createApp(options = {}) {
       const ctx = getRequestContext(req);
       const pathname = ctx.parsedUrl.pathname;
       const method = (req.method || 'GET').toUpperCase();
+
+      if (pathname === '/__internal/allow-domain') {
+        return handleInternalAllowDomain(req, res, ctx);
+      }
 
       if (pathname === '/healthz') {
         return sendJson(res, 200, { status: 'ok' });
@@ -3915,7 +4892,22 @@ export function createApp(options = {}) {
         }
       }
 
-      const link = normalizeRow(stmts.getBySlug.get(slug));
+      const reqDomain = ctx.parsedUrl.hostname.toLowerCase();
+      const domainRecord = stmts.getDomain.get(reqDomain);
+      if (domainRecord && Number(domainRecord.enabled) === 0) {
+        return sendLandingOr404(res, {
+          host: ctx.host,
+          isRoot: false,
+          slug,
+        });
+      }
+
+      // 多域名路由匹配：优先命中该自定义域名专属规则，未配置专属规则时回退至全部域名通用 (*) 规则
+      let link = normalizeRow(stmts.getByKey.get(reqDomain, slug));
+      if (!link) {
+        link = normalizeRow(stmts.getByKey.get('*', slug));
+      }
+
       if (!link || !link.enabled) {
         return sendLandingOr404(res, {
           host: ctx.host,
@@ -3927,7 +4919,7 @@ export function createApp(options = {}) {
       // 1. 若开启了微信/QQ 防拦提示，且当前访客处于微信或 QQ 聊天内置浏览器中，展示右上角浏览器打开引导
       if (method === 'GET' && link.wechat_tip && isWechatOrQqInApp(ctx.userAgent)) {
         sendWechatGuideHtml(res, ctx.parsedUrl.toString());
-        recordUniqueIpClick(link.slug, ctx.clientIp);
+        recordUniqueIpClick(link.domain, link.slug, ctx.clientIp);
         return;
       }
 
@@ -3945,7 +4937,7 @@ export function createApp(options = {}) {
         );
         if (ordered.length > 1) {
           sendSmartRouteHtml(res, ordered);
-          recordUniqueIpClick(link.slug, ctx.clientIp);
+          recordUniqueIpClick(link.domain, link.slug, ctx.clientIp);
           return;
         }
       }
@@ -3974,7 +4966,7 @@ export function createApp(options = {}) {
       res.end();
 
       if (method === 'GET') {
-        recordUniqueIpClick(link.slug, ctx.clientIp);
+        recordUniqueIpClick(link.domain, link.slug, ctx.clientIp);
       }
     } catch (err) {
       console.error('Unhandled HTTP request error:', err);

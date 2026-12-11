@@ -16,5 +16,8 @@ services:
       - ADMIN_PATH=${ADMIN_PATH:-/admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:?请在 .env 或环境变量中设置至少 8 位的 ADMIN_PASSWORD 强密码}
       - ADMIN_IP_ALLOWLIST=${ADMIN_IP_ALLOWLIST:-}
+      - PRIMARY_DOMAINS=${PRIMARY_DOMAINS:-}
+      - SERVER_PUBLIC_IP=${SERVER_PUBLIC_IP:-}
+      - INTERNAL_ASK_TOKEN=${INTERNAL_ASK_TOKEN:-}
     volumes:
       - ./data:/app/data
