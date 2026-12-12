@@ -733,3 +733,142 @@ test('自定义多域名管理与按需 HTTPS (Caddy ask) 鉴权、专属路由�
     await srv.close();
   }
 });
+
+test('X / Twitter 爬虫专用 302 分流：Twitterbot 独享 302 指定卡片域名且不计点击，真实访客照常跳转', async () => {
+  const srv = await startTestServer({ primaryDomains: 'x.example.com' });
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+  };
+
+  try {
+    const login = await fetch(`${srv.baseUrl}/admin/api/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...headers, Cookie: cookie };
+
+    // 1. 校验防自环与非法协议拦截
+    const badProto = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        slug: 'promo',
+        url: 'https://real-target.example.org/app',
+        twitter_bot_url: 'javascript:alert(1)',
+      }),
+    });
+    assert.equal(badProto.status, 400);
+
+    const selfLoop = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        slug: 'promo',
+        url: 'https://real-target.example.org/app',
+        twitter_bot_url: 'https://x.example.com/promo',
+      }),
+    });
+    assert.equal(selfLoop.status, 400);
+
+    // 2. 创建带多备用链 + 301 + 微信提示 + X/Twitter 爬虫专用地址的短链
+    const createRes = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        slug: 'promo',
+        urls: ['https://real-target-1.example.org/dl', 'https://real-target-2.example.org/dl'],
+        status_code: 301,
+        smart_route: true,
+        wechat_tip: true,
+        twitter_bot_url: 'card-display.example.net/show',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()).link;
+    assert.equal(created.twitter_bot_url, 'https://card-display.example.net/show');
+
+    // 3. Twitterbot GET/HEAD 请求：即使带 Accept: text/html 也必须单独 302 到卡片展示域名，且不计点击
+    const botGet = await fetch(`${srv.baseUrl}/promo?ref=tw`, {
+      redirect: 'manual',
+      headers: {
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent': 'Twitterbot/1.0',
+        'X-Real-IP': '199.16.156.124',
+      },
+    });
+    assert.equal(botGet.status, 302);
+    assert.equal(botGet.headers.get('location'), 'https://card-display.example.net/show?ref=tw');
+
+    const botHead = await fetch(`${srv.baseUrl}/promo`, {
+      method: 'HEAD',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'Twitterbot/1.0',
+        'X-Real-IP': '199.16.156.125',
+      },
+    });
+    assert.equal(botHead.status, 302);
+    assert.equal(botHead.headers.get('location'), 'https://card-display.example.net/show');
+
+    const listAfterBot = await (
+      await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: cookie } })
+    ).json();
+    assert.equal(listAfterBot.links.find((l) => l.slug === 'promo').clicks, 0, '爬虫访问不应计入点击数');
+
+    // 4. 真实用户在 X App / 手机浏览器点击：绝不误判为爬虫，正常走真实目标页并计 1 次点击
+    const realUser = await fetch(`${srv.baseUrl}/promo`, {
+      redirect: 'manual',
+      headers: {
+        Accept: '*/*',
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) Twitter for iPhone',
+        'X-Real-IP': '203.0.113.88',
+      },
+    });
+    assert.equal(realUser.status, 301);
+    assert.equal(realUser.headers.get('location'), 'https://real-target-1.example.org/dl');
+
+    const listAfterUser = await (
+      await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: cookie } })
+    ).json();
+    assert.equal(listAfterUser.links.find((l) => l.slug === 'promo').clicks, 1);
+
+    // 5. 更新短链不传 twitter_bot_url 时应保留原值；显式传空字符串则清除爬虫分流
+    await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({
+        old_slug: 'promo',
+        slug: 'promo',
+        url: 'https://real-target-1.example.org/dl',
+        status_code: 302,
+      }),
+    });
+    const stillBot = await fetch(`${srv.baseUrl}/promo`, {
+      redirect: 'manual',
+      headers: { 'User-Agent': 'Twitterbot/1.0' },
+    });
+    assert.equal(stillBot.headers.get('location'), 'https://card-display.example.net/show');
+
+    await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({
+        old_slug: 'promo',
+        slug: 'promo',
+        url: 'https://real-target-1.example.org/dl',
+        status_code: 302,
+        twitter_bot_url: '',
+      }),
+    });
+    const clearedBot = await fetch(`${srv.baseUrl}/promo`, {
+      redirect: 'manual',
+      headers: { 'User-Agent': 'Twitterbot/1.0' },
+    });
+    assert.equal(clearedBot.headers.get('location'), 'https://real-target-1.example.org/dl');
+  } finally {
+    await srv.close();
+  }
+});

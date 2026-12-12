@@ -531,6 +531,7 @@ export function createApp(options = {}) {
       locked INTEGER NOT NULL DEFAULT 0,
       smart_route INTEGER NOT NULL DEFAULT 1,
       wechat_tip INTEGER NOT NULL DEFAULT 0,
+      twitter_bot_url TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_accessed_at TEXT,
@@ -587,6 +588,9 @@ export function createApp(options = {}) {
   if (!linkColumns.some((col) => col.name === 'wechat_tip')) {
     db.exec('ALTER TABLE links ADD COLUMN wechat_tip INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!linkColumns.some((col) => col.name === 'twitter_bot_url')) {
+    db.exec("ALTER TABLE links ADD COLUMN twitter_bot_url TEXT NOT NULL DEFAULT '';");
+  }
   if (!linkColumns.some((col) => col.name === 'domain')) {
     db.exec('BEGIN');
     try {
@@ -603,6 +607,7 @@ export function createApp(options = {}) {
           locked INTEGER NOT NULL DEFAULT 0,
           smart_route INTEGER NOT NULL DEFAULT 1,
           wechat_tip INTEGER NOT NULL DEFAULT 0,
+          twitter_bot_url TEXT NOT NULL DEFAULT '',
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           last_accessed_at TEXT,
@@ -610,11 +615,11 @@ export function createApp(options = {}) {
         );
         INSERT INTO links_v2 (
           domain, slug, url, targets_json, status_code, clicks, note,
-          enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at
+          enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at
         )
         SELECT
           '*', slug, url, targets_json, status_code, clicks, note,
-          enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at
+          enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at
         FROM links;
         DROP TABLE links;
         ALTER TABLE links_v2 RENAME TO links;
@@ -660,7 +665,7 @@ export function createApp(options = {}) {
 
   const stmts = {
     getByKey: db.prepare(
-      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
     ),
     recordClick: db.prepare(
       'UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE domain = ? AND slug = ?'
@@ -676,20 +681,20 @@ export function createApp(options = {}) {
       'UPDATE OR IGNORE link_click_ips SET domain = ?, slug = ? WHERE domain = ? AND slug = ?'
     ),
     listAll: db.prepare(
-      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
     ),
     listEnabled: db.prepare(
-      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
     ),
     countLinksByDomain: db.prepare('SELECT COUNT(*) AS cnt FROM links WHERE domain = ?'),
     groupLinkCountsByDomain: db.prepare("SELECT domain, COUNT(*) AS cnt FROM links WHERE domain != '*' GROUP BY domain"),
     insert: db.prepare(`
-      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     updateSameKey: db.prepare(`
       UPDATE links
-      SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, smart_route = ?, wechat_tip = ?, updated_at = ?, last_accessed_at = ?
+      SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, smart_route = ?, wechat_tip = ?, twitter_bot_url = ?, updated_at = ?, last_accessed_at = ?
       WHERE domain = ? AND slug = ?
     `),
     // 乐观锁回写探测状态：仅当 updated_at 未变时才更新，绝不覆盖管理员在探测期间做出的手工修改
@@ -702,8 +707,8 @@ export function createApp(options = {}) {
     toggleLocked: db.prepare('UPDATE links SET locked = ?, updated_at = ? WHERE domain = ? AND slug = ?'),
     remove: db.prepare('DELETE FROM links WHERE domain = ? AND slug = ?'),
     upsertImport: db.prepare(`
-      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(domain, slug) DO UPDATE SET
         url = excluded.url,
         targets_json = excluded.targets_json,
@@ -713,6 +718,7 @@ export function createApp(options = {}) {
         enabled = excluded.enabled,
         smart_route = excluded.smart_route,
         wechat_tip = excluded.wechat_tip,
+        twitter_bot_url = excluded.twitter_bot_url,
         updated_at = excluded.updated_at
       WHERE links.locked = 0
     `),
@@ -886,6 +892,7 @@ export function createApp(options = {}) {
       locked: Number(row.locked) === 1 ? 1 : 0,
       smart_route: row.smart_route === undefined || row.smart_route === null ? 1 : (Number(row.smart_route) === 0 ? 0 : 1),
       wechat_tip: Number(row.wechat_tip) === 1 ? 1 : 0,
+      twitter_bot_url: row.twitter_bot_url ? String(row.twitter_bot_url) : '',
       created_at: String(row.created_at || ''),
       updated_at: String(row.updated_at || ''),
       last_accessed_at: row.last_accessed_at ? String(row.last_accessed_at) : null,
@@ -1428,6 +1435,32 @@ export function createApp(options = {}) {
       activeUrl: preferred.url,
       targets,
     };
+  }
+
+  function parseAndValidateOptionalBotUrl(rawUrl, ctx, slug, linkDomain = '*') {
+    if (rawUrl === undefined || rawUrl === null) {
+      return { ok: true, url: '' };
+    }
+    const cleaned = stripInvisibleChars(String(rawUrl));
+    if (!cleaned) {
+      return { ok: true, url: '' };
+    }
+    let candidate = cleaned;
+    const lower = candidate.toLowerCase();
+    const hasScheme =
+      lower.includes('://') ||
+      lower.startsWith('javascript:') ||
+      lower.startsWith('data:') ||
+      lower.startsWith('mailto:') ||
+      lower.startsWith('vbscript:');
+    if (!hasScheme && candidate.includes('.')) {
+      candidate = 'https://' + candidate;
+    }
+    const check = validateTargetUrl(candidate, ctx, slug, linkDomain);
+    if (!check.ok) {
+      return { ok: false, error: `X / Twitter 爬虫专用地址：${check.error}` };
+    }
+    return { ok: true, url: check.url };
   }
 
   function getRequestContext(req) {
@@ -2057,6 +2090,14 @@ export function createApp(options = {}) {
         const targetsCheck = parseAndValidateCandidateTargets(body, ctx, slugCheck.slug, [], domainCheck.domain);
         if (!targetsCheck.ok) return sendJson(res, 400, { error: targetsCheck.error });
 
+        const botUrlCheck = parseAndValidateOptionalBotUrl(
+          body.twitter_bot_url,
+          ctx,
+          slugCheck.slug,
+          domainCheck.domain
+        );
+        if (!botUrlCheck.ok) return sendJson(res, 400, { error: botUrlCheck.error });
+
         const existing = normalizeRow(stmts.getByKey.get(domainCheck.domain, slugCheck.slug));
         if (existing) {
           const scopeText = domainCheck.domain === '*' ? '全部通用域名' : domainCheck.domain;
@@ -2086,6 +2127,7 @@ export function createApp(options = {}) {
           locked,
           smartRoute,
           wechatTip,
+          botUrlCheck.url,
           now,
           now,
           null
@@ -2095,7 +2137,8 @@ export function createApp(options = {}) {
         writeAudit(
           'LINK_CREATE',
           formatAuditRouteTarget(created.domain, created.slug),
-          `目标: ${created.url} (共 ${created.targets.length} 个候选链接, ${created.status_code})`,
+          `目标: ${created.url} (共 ${created.targets.length} 个候选链接, ${created.status_code})` +
+            (created.twitter_bot_url ? ` | X爬虫302: ${created.twitter_bot_url}` : ''),
           ctx
         );
 
@@ -2151,6 +2194,16 @@ export function createApp(options = {}) {
         );
         if (!targetsCheck.ok) return sendJson(res, 400, { error: targetsCheck.error });
 
+        const nextTwitterBotRaw =
+          body.twitter_bot_url === undefined ? existing.twitter_bot_url : body.twitter_bot_url;
+        const botUrlCheck = parseAndValidateOptionalBotUrl(
+          nextTwitterBotRaw,
+          ctx,
+          newCheck.slug,
+          newDomainCheck.domain
+        );
+        if (!botUrlCheck.ok) return sendJson(res, 400, { error: botUrlCheck.error });
+
         const now = new Date().toISOString();
         const resetClicks = Boolean(body.reset_clicks);
         const nextClicks = resetClicks ? 0 : existing.clicks;
@@ -2196,6 +2249,7 @@ export function createApp(options = {}) {
               nextLocked,
               nextSmartRoute,
               nextWechatTip,
+              botUrlCheck.url,
               existing.created_at,
               now,
               nextLastAccessed
@@ -2224,6 +2278,7 @@ export function createApp(options = {}) {
             nextLocked,
             nextSmartRoute,
             nextWechatTip,
+            botUrlCheck.url,
             now,
             nextLastAccessed,
             newDomainCheck.domain,
@@ -2239,6 +2294,9 @@ export function createApp(options = {}) {
         if (existing.domain !== updated.domain) diffParts.push(`生效域名: ${existing.domain} -> ${updated.domain}`);
         if (existing.slug !== updated.slug) diffParts.push(`路径: ${existing.slug} -> ${updated.slug}`);
         if (existing.url !== updated.url) diffParts.push(`当前地址: ${existing.url} -> ${updated.url}`);
+        if (existing.twitter_bot_url !== updated.twitter_bot_url) {
+          diffParts.push(`X爬虫302: ${existing.twitter_bot_url || '无'} -> ${updated.twitter_bot_url || '无'}`);
+        }
         if (existing.targets.length !== updated.targets.length) {
           diffParts.push(`候选数: ${existing.targets.length} -> ${updated.targets.length}`);
         }
@@ -2378,6 +2436,11 @@ export function createApp(options = {}) {
               skipped += 1;
               continue;
             }
+            const bc = parseAndValidateOptionalBotUrl(raw.twitter_bot_url, ctx, sc.slug, dc.domain);
+            if (!bc.ok) {
+              skipped += 1;
+              continue;
+            }
             const rawClicks = Number(raw.clicks);
             const safeClicks =
               Number.isFinite(rawClicks) && rawClicks > 0
@@ -2400,6 +2463,7 @@ export function createApp(options = {}) {
               raw.locked ? 1 : 0,
               raw.smart_route === 0 || raw.smart_route === false ? 0 : 1,
               raw.wechat_tip ? 1 : 0,
+              bc.url,
               createdAt,
               now,
               lastAccessedAt
@@ -2763,6 +2827,7 @@ export function createApp(options = {}) {
     .tag-failover { background: #fef9c3; color: #854d0e; border: 1px solid #fde047; font-size: 11px; padding: 1px 7px; }
     .tag-dead { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; font-size: 11px; padding: 1px 7px; }
     .tag-domain { background: #f3e8ff; color: #7e22ce; border: 1px solid #e9d5ff; font-size: 11px; padding: 1px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .tag-xcard { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; font-size: 11px; padding: 1px 7px; }
     .clicks-num { font-weight: 700; font-size: 14px; }
     .time-sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
 
@@ -3136,6 +3201,12 @@ export function createApp(options = {}) {
         <div class="form-group">
           <label class="form-label" for="noteInput">备注说明（选填）</label>
           <input id="noteInput" type="text" class="input" placeholder="例如：渠道包下载主备池 / 落地页" maxlength="200" />
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="twitterBotUrlInput">X / Twitter 爬虫专用 302 地址（选填，用于卡片显示指定域名）</label>
+          <input id="twitterBotUrlInput" type="text" class="input" placeholder="例如：https://card.yourdomain.com/page（留空则不区分爬虫）" maxlength="2048" />
+          <div class="form-hint">仅当 X / Twitter 抓取卡片爬虫 (Twitterbot) 访问时单独返回 302 到此地址（且不计入点击统计）；真实用户点击仍照常跳转上方目标网址。</div>
         </div>
 
         <div class="form-group checkbox-row">
@@ -3620,6 +3691,14 @@ export function createApp(options = {}) {
             urlTop.appendChild(badge);
           }
 
+          if (item.twitter_bot_url) {
+            var xBadge = document.createElement('span');
+            xBadge.className = 'tag tag-xcard';
+            xBadge.textContent = 'X卡片分流';
+            xBadge.title = 'X / Twitter 爬虫 (Twitterbot) 单独 302 跳转至: ' + readableUrl(item.twitter_bot_url);
+            urlTop.appendChild(xBadge);
+          }
+
           tdUrl.appendChild(urlTop);
           if (item.note) {
             var noteDiv = document.createElement('div');
@@ -3899,6 +3978,7 @@ export function createApp(options = {}) {
         updateCandidateCountHint();
         document.getElementById('statusCodeSelect').value = isEdit ? String(editItem.status_code) : '302';
         document.getElementById('noteInput').value = isEdit ? (editItem.note || '') : '';
+        document.getElementById('twitterBotUrlInput').value = isEdit && editItem.twitter_bot_url ? readableUrl(editItem.twitter_bot_url) : '';
         document.getElementById('smartRouteCheckbox').checked = isEdit ? (editItem.smart_route !== 0) : true;
         document.getElementById('wechatTipCheckbox').checked = isEdit ? Boolean(editItem.wechat_tip) : false;
         document.getElementById('lockLinkCheckbox').checked = isEdit ? Boolean(editItem.locked) : false;
@@ -4411,6 +4491,7 @@ export function createApp(options = {}) {
           urls: lines,
           status_code: Number(document.getElementById('statusCodeSelect').value),
           note: document.getElementById('noteInput').value.trim(),
+          twitter_bot_url: document.getElementById('twitterBotUrlInput').value.trim(),
           smart_route: document.getElementById('smartRouteCheckbox').checked,
           wechat_tip: document.getElementById('wechatTipCheckbox').checked,
           locked: document.getElementById('lockLinkCheckbox').checked
@@ -4536,6 +4617,11 @@ export function createApp(options = {}) {
   function isWechatOrQqInApp(ua) {
     if (!ua) return false;
     return /MicroMessenger\/| QQ\/|V1_AND_SQ_|V1_IPH_SQ_/i.test(String(ua));
+  }
+
+  function isTwitterBot(ua) {
+    if (!ua) return false;
+    return /Twitterbot/i.test(String(ua));
   }
 
   function sendWechatGuideHtml(res, currentUrl) {
@@ -4914,6 +5000,25 @@ export function createApp(options = {}) {
           isRoot: slug === '@',
           slug,
         });
+      }
+
+      // 0. 若配置了 X / Twitter 爬虫专用 302 地址，且访问者为 Twitterbot 抓取卡片爬虫，
+      //    单独返回 302 跳转至指定卡片展示域名（支持 GET/HEAD，不走测速/微信引导页，且不计入点击统计）
+      if (link.twitter_bot_url && isTwitterBot(ctx.userAgent)) {
+        const botTarget = mergeIncomingQuery(link.twitter_bot_url, ctx.parsedUrl.searchParams);
+        let safeBotLocation = botTarget;
+        try {
+          safeBotLocation = new URL(botTarget).toString();
+        } catch {
+          safeBotLocation = encodeURI(botTarget);
+        }
+        res.writeHead(302, {
+          Location: safeBotLocation,
+          'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end();
+        return;
       }
 
       // 1. 若开启了微信/QQ 防拦提示，且当前访客处于微信或 QQ 聊天内置浏览器中，展示右上角浏览器打开引导
