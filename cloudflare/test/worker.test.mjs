@@ -330,15 +330,16 @@ test('CF Workers 核心路由：独立 IP 去重且重复 IP 0 次 UPDATE 写库
       }),
     });
 
-    // 3. 验证多域名优先级 + 附加参数透传
+    // 3. 验证多域名优先级 + 附加参数透传（携带真实手机浏览器 UA）
+    const realUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1';
     const hitMain = await callWorker(worker, env, 'https://main.example.com/go?ref=123', {
-      headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      headers: { 'CF-Connecting-IP': '198.51.100.10', 'User-Agent': realUa },
     });
     assert.equal(hitMain.status, 302);
     assert.equal(hitMain.headers.get('location'), 'https://global-target.example.org/app?ref=123');
 
     const hitVip = await callWorker(worker, env, 'https://vip.example.com/go', {
-      headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      headers: { 'CF-Connecting-IP': '198.51.100.10', 'User-Agent': realUa },
     });
     assert.equal(hitVip.status, 302);
     assert.equal(hitVip.headers.get('location'), 'https://vip-target.example.org/app');
@@ -347,10 +348,53 @@ test('CF Workers 核心路由：独立 IP 去重且重复 IP 0 次 UPDATE 写库
     const updatesBeforeRepeat = db.metrics.linkClickUpdates;
     for (let i = 0; i < 5; i++) {
       await callWorker(worker, env, 'https://main.example.com/go', {
-        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+        headers: { 'CF-Connecting-IP': '198.51.100.10', 'User-Agent': realUa },
       });
     }
     assert.equal(db.metrics.linkClickUpdates, updatesBeforeRepeat, '重复 IP 访问不得执行 UPDATE links 写库');
+
+    // 4.5 验证常见搜索引擎/社媒/AI/监控爬虫、curl、空 UA 与 prefetch 预加载均照常跳转但 0 写库、0 计数
+    const writesBeforeBots = db.metrics.totalWrites;
+    const crawlerUas = [
+      '',
+      'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+      'Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)',
+      'Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)',
+      'Mozilla/5.0 (Linux; Android 5.0) AppleWebKit/537.36 Bytespider',
+      'TelegramBot (like TwitterBot)',
+      'facebookexternalhit/1.1',
+      'GPTBot/1.0',
+      'curl/8.5.0',
+      'python-requests/2.31.0',
+      'Mozilla/5.0 HeadlessChrome/125.0.0.0 Safari/537.36',
+      'WhatsApp/2.23.20.0',
+    ];
+    for (let i = 0; i < crawlerUas.length; i++) {
+      const r = await callWorker(worker, env, 'https://vip.example.com/go', {
+        headers: { 'CF-Connecting-IP': `198.51.100.${100 + i}`, 'User-Agent': crawlerUas[i] },
+      });
+      assert.equal(r.status, 302);
+    }
+    const prefetchRes = await callWorker(worker, env, 'https://vip.example.com/go', {
+      headers: {
+        'CF-Connecting-IP': '198.51.100.220',
+        'User-Agent': realUa,
+        'Sec-Purpose': 'prefetch',
+      },
+    });
+    assert.equal(prefetchRes.status, 302);
+    assert.equal(db.metrics.totalWrites, writesBeforeBots, '所有爬虫与预加载请求应完全 0 D1 写库');
+
+    const linksAfterBots = await (
+      await callWorker(worker, env, 'https://main.example.com/admin/api/links', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.1' },
+      })
+    ).json();
+    assert.equal(
+      linksAfterBots.links.find((l) => l.domain === 'vip.example.com' && l.slug === 'go').clicks,
+      1,
+      '爬虫访问不应增加 vip.example.com/go 点击数'
+    );
 
     // 5. 验证 Twitterbot 单独 302 且 0 写库、不计点击
     const writesBeforeBot = db.metrics.totalWrites;

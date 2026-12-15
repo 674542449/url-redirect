@@ -375,27 +375,52 @@ test('独立 IP 点击去重统计：同一 IP 多次访问不重复计数，不
       body: JSON.stringify({ slug: 'efg', url: 'https://example.com/b' }),
     });
 
+    const humanUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
+
     // IP 1 连续点击 /abc 5 次 -> 只应计 1 次
     for (let i = 0; i < 5; i++) {
       const r = await fetch(`${srv.baseUrl}/abc`, {
         redirect: 'manual',
-        headers: { 'X-Real-IP': '203.0.113.10' },
+        headers: { 'X-Real-IP': '203.0.113.10', 'User-Agent': humanUa },
       });
       assert.equal(r.status, 302);
     }
 
-    // IP 2 连续点击 /abc 3 次 -> /abc 累计应为 2 次
+    // 常见爬虫、curl 与 prefetch 预加载用不同 IP 访问 /abc -> 正常 302 但绝对不计入点击数
+    const botUas = [
+      'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+      'Mozilla/5.0 (compatible; Baiduspider/2.0)',
+      'TelegramBot (like TwitterBot)',
+      'facebookexternalhit/1.1',
+      'GPTBot/1.0',
+      'curl/8.5.0',
+      'python-requests/2.31.0',
+      'Mozilla/5.0 HeadlessChrome/125.0.0.0',
+    ];
+    for (let i = 0; i < botUas.length; i++) {
+      const r = await fetch(`${srv.baseUrl}/abc`, {
+        redirect: 'manual',
+        headers: { 'X-Real-IP': `198.51.100.${150 + i}`, 'User-Agent': botUas[i] },
+      });
+      assert.equal(r.status, 302);
+    }
+    await fetch(`${srv.baseUrl}/abc`, {
+      redirect: 'manual',
+      headers: { 'X-Real-IP': '198.51.100.240', 'User-Agent': humanUa, 'Sec-Purpose': 'prefetch' },
+    });
+
+    // IP 2 连续点击 /abc 3 次 -> /abc 累计应为 2 次（未被上方爬虫污染）
     for (let i = 0; i < 3; i++) {
       await fetch(`${srv.baseUrl}/abc`, {
         redirect: 'manual',
-        headers: { 'X-Real-IP': '198.51.100.22' },
+        headers: { 'X-Real-IP': '198.51.100.22', 'User-Agent': humanUa },
       });
     }
 
     // IP 1 点击另一条路径 /efg -> /efg 应正常计为 1 次
     await fetch(`${srv.baseUrl}/efg`, {
       redirect: 'manual',
-      headers: { 'X-Real-IP': '203.0.113.10' },
+      headers: { 'X-Real-IP': '203.0.113.10', 'User-Agent': humanUa },
     });
 
     const list1 = await (
@@ -420,7 +445,7 @@ test('独立 IP 点击去重统计：同一 IP 多次访问不重复计数，不
 
     await fetch(`${srv.baseUrl}/abc`, {
       redirect: 'manual',
-      headers: { 'X-Real-IP': '203.0.113.10' },
+      headers: { 'X-Real-IP': '203.0.113.10', 'User-Agent': humanUa },
     });
 
     const list2 = await (

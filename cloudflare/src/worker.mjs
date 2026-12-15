@@ -354,6 +354,27 @@ function isTwitterBot(ua) {
   return /Twitterbot/i.test(String(ua));
 }
 
+const KNOWN_BOT_UA_RE =
+  /(?:googlebot|adsbot-google|mediapartners-google|google-inspectiontool|storebot-google|bingbot|bingpreview|msnbot|adidxbot|baiduspider|sogou|360spider|yisouspider|bytespider|petalbot|shenmaspider|yandexbot|duckduckbot|applebot|slurp|naverbot|yeti\/|seznambot|twitterbot|facebookexternalhit|facebot|meta-externalagent|meta-externalfetcher|telegrambot|discordbot|slackbot|slack-imgproxy|linkedinbot|pinterestbot|line-poker|redditbot|skypeuripreview|kakaotalk-scrap|dingtalkbot|larkurlpreview|quora link preview|vkshare|embedly|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|anthropic-ai|perplexitybot|ccbot|amazonbot|cohere-ai|ahrefsbot|semrushbot|mj12bot|dotbot|blexbot|dataforseobot|screaming frog|archive\.org_bot|ia_archiver|uptimerobot|pingdom|statuscake|better uptime|site24x7|datadog|newrelicpinger|gtmetrix|headlesschrome|phantomjs|playwright|puppeteer|lighthouse|curl\/|wget\/|httpie\/|postmanruntime\/|insomnia\/|go-http-client|python-requests|python-urllib|aiohttp|httpx\/|urllib3|libwww-perl|scrapy|axios\/|node-fetch|undici|apache-httpclient|^whatsapp\/|\b(?:bot|spider|crawler|scraper|archiver)\b)/i;
+
+export function isAutomatedBot(ua, request = null) {
+  const cleanUa = String(ua || '').trim();
+  // 空 UA 几乎全部来自扫描器/采集脚本，不计入真人点击
+  if (!cleanUa) return true;
+  if (KNOWN_BOT_UA_RE.test(cleanUa)) return true;
+
+  if (request) {
+    // 浏览器静默预加载/预览抓取，并非用户真实点击进入
+    const purpose = `${request.headers.get('purpose') || ''} ${request.headers.get('sec-purpose') || ''}`.toLowerCase();
+    if (purpose.includes('prefetch') || purpose.includes('preview')) return true;
+    // Cloudflare 边缘原生识别的已验证爬虫
+    if (request.cf && request.cf.botManagement && request.cf.botManagement.verifiedBot === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function mergeIncomingQuery(targetUrlStr, incomingSearchParams) {
   if (!incomingSearchParams) return targetUrlStr;
   let hasIncoming = false;
@@ -2410,6 +2431,7 @@ export function createWorkerHandler(testOptions = {}) {
 
       const scheduleClick = () => {
         if (method !== 'GET') return;
+        if (isAutomatedBot(userAgent, request)) return;
         const p = recordUniqueIpClick(db, link.domain, link.slug, clientIp);
         if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
       };

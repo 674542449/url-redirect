@@ -3093,7 +3093,7 @@ export function createApp(options = {}) {
       <div class="stat-card">
         <div class="stat-label">累计独立 IP 点击量</div>
         <div id="statTotalClicks" class="stat-value">0</div>
-        <div class="stat-extra">同一 IP 多次点击不重复计算</div>
+        <div class="stat-extra">同 IP 去重 · 已自动过滤常见爬虫</div>
       </div>
       <div class="stat-card" style="cursor: pointer;" id="securityStatCard" title="点击查看安全防护设置与操作审计日志">
         <div class="stat-label">防篡改安全状态（点击查看日志）</div>
@@ -4624,6 +4624,20 @@ export function createApp(options = {}) {
     return /Twitterbot/i.test(String(ua));
   }
 
+  const KNOWN_BOT_UA_RE =
+    /(?:googlebot|adsbot-google|mediapartners-google|google-inspectiontool|storebot-google|bingbot|bingpreview|msnbot|adidxbot|baiduspider|sogou|360spider|yisouspider|bytespider|petalbot|shenmaspider|yandexbot|duckduckbot|applebot|slurp|naverbot|yeti\/|seznambot|twitterbot|facebookexternalhit|facebot|meta-externalagent|meta-externalfetcher|telegrambot|discordbot|slackbot|slack-imgproxy|linkedinbot|pinterestbot|line-poker|redditbot|skypeuripreview|kakaotalk-scrap|dingtalkbot|larkurlpreview|quora link preview|vkshare|embedly|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|anthropic-ai|perplexitybot|ccbot|amazonbot|cohere-ai|ahrefsbot|semrushbot|mj12bot|dotbot|blexbot|dataforseobot|screaming frog|archive\.org_bot|ia_archiver|uptimerobot|pingdom|statuscake|better uptime|site24x7|datadog|newrelicpinger|gtmetrix|headlesschrome|phantomjs|playwright|puppeteer|lighthouse|curl\/|wget\/|httpie\/|postmanruntime\/|insomnia\/|go-http-client|python-requests|python-urllib|aiohttp|httpx\/|urllib3|libwww-perl|scrapy|axios\/|node-fetch|undici|apache-httpclient|^whatsapp\/|\b(?:bot|spider|crawler|scraper|archiver)\b)/i;
+
+  function isAutomatedBot(ua, reqHeaders = null) {
+    const cleanUa = String(ua || '').trim();
+    if (!cleanUa) return true;
+    if (KNOWN_BOT_UA_RE.test(cleanUa)) return true;
+    if (reqHeaders) {
+      const purpose = `${reqHeaders.purpose || ''} ${reqHeaders['sec-purpose'] || ''}`.toLowerCase();
+      if (purpose.includes('prefetch') || purpose.includes('preview')) return true;
+    }
+    return false;
+  }
+
   function sendWechatGuideHtml(res, currentUrl) {
     const nonce = crypto.randomBytes(16).toString('base64');
     const safeUrlJson = JSON.stringify(currentUrl).replace(/</g, '\\u003c');
@@ -4908,7 +4922,8 @@ export function createApp(options = {}) {
     res.end(html);
   }
 
-  function recordUniqueIpClick(domain, slug, clientIp) {
+  function recordUniqueIpClick(domain, slug, clientIp, userAgent = '', reqHeaders = null) {
+    if (isAutomatedBot(userAgent, reqHeaders)) return;
     try {
       const nowIso = new Date().toISOString();
       const ipHash = hashClickIp(clientIp);
@@ -5024,7 +5039,7 @@ export function createApp(options = {}) {
       // 1. 若开启了微信/QQ 防拦提示，且当前访客处于微信或 QQ 聊天内置浏览器中，展示右上角浏览器打开引导
       if (method === 'GET' && link.wechat_tip && isWechatOrQqInApp(ctx.userAgent)) {
         sendWechatGuideHtml(res, ctx.parsedUrl.toString());
-        recordUniqueIpClick(link.domain, link.slug, ctx.clientIp);
+        recordUniqueIpClick(link.domain, link.slug, ctx.clientIp, ctx.userAgent, req.headers);
         return;
       }
 
@@ -5042,7 +5057,7 @@ export function createApp(options = {}) {
         );
         if (ordered.length > 1) {
           sendSmartRouteHtml(res, ordered);
-          recordUniqueIpClick(link.domain, link.slug, ctx.clientIp);
+          recordUniqueIpClick(link.domain, link.slug, ctx.clientIp, ctx.userAgent, req.headers);
           return;
         }
       }
@@ -5071,7 +5086,7 @@ export function createApp(options = {}) {
       res.end();
 
       if (method === 'GET') {
-        recordUniqueIpClick(link.domain, link.slug, ctx.clientIp);
+        recordUniqueIpClick(link.domain, link.slug, ctx.clientIp, ctx.userAgent, req.headers);
       }
     } catch (err) {
       console.error('Unhandled HTTP request error:', err);

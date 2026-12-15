@@ -904,7 +904,7 @@ export function renderAdminHtmlResponse(adminPath) {
       <div class="stat-card">
         <div class="stat-label">累计独立 IP 点击量</div>
         <div id="statTotalClicks" class="stat-value">0</div>
-        <div class="stat-extra">同一 IP 重复点击 0 写入且不重复计数</div>
+        <div class="stat-extra">同 IP 去重 · 已自动过滤常见爬虫</div>
       </div>
       <div class="stat-card" style="cursor: pointer;" id="securityStatCard" title="点击查看安全防护设置与操作审计日志">
         <div class="stat-label">防篡改安全状态（点击查看日志）</div>
