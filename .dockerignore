@@ -6,3 +6,5 @@ data
 test
 README.md
 *.log
+cloudflare
+Caddyfile.example

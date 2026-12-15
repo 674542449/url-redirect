@@ -1,0 +1,451 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  createWorkerHandler,
+  computeTotpCode,
+  verifyTotpToken,
+  probeUrlHealth,
+} from '../src/worker.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SCHEMA_SQL = fs.readFileSync(path.join(__dirname, '../schema.sql'), 'utf8');
+
+/**
+ * 基于 Node 24 原生 SQLite 的 Cloudflare D1 API 兼容测试适配器，
+ * 附带写入 SQL 计数器，用来严格验证「重复 IP 0 次 UPDATE 写库优化」。
+ */
+function createMockD1() {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(SCHEMA_SQL);
+  const metrics = { linkClickUpdates: 0, totalWrites: 0 };
+
+  function makeStmt(sql, boundParams = []) {
+    return {
+      sql,
+      params: boundParams,
+      bind(...args) {
+        return makeStmt(sql, args);
+      },
+      async first() {
+        const row = sqlite.prepare(sql).get(...boundParams);
+        return row === undefined ? null : row;
+      },
+      async all() {
+        const results = sqlite.prepare(sql).all(...boundParams);
+        return { success: true, results, meta: { changes: 0 } };
+      },
+      async run() {
+        const upper = sql.trim().toUpperCase();
+        if (upper.startsWith('INSERT') || upper.startsWith('UPDATE') || upper.startsWith('DELETE')) {
+          metrics.totalWrites += 1;
+          if (upper.startsWith('UPDATE LINKS SET CLICKS = CLICKS + 1')) {
+            metrics.linkClickUpdates += 1;
+          }
+        }
+        const info = sqlite.prepare(sql).run(...boundParams);
+        return {
+          success: true,
+          results: [],
+          meta: { changes: Number(info.changes) || 0, last_row_id: Number(info.lastInsertRowid) || 0 },
+        };
+      },
+    };
+  }
+
+  return {
+    metrics,
+    close() {
+      sqlite.close();
+    },
+    prepare(sql) {
+      return makeStmt(sql, []);
+    },
+    async batch(stmts) {
+      sqlite.exec('BEGIN');
+      try {
+        const out = [];
+        for (const s of stmts) {
+          out.push(await s.run());
+        }
+        sqlite.exec('COMMIT');
+        return out;
+      } catch (err) {
+        sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+}
+
+function createWaitUntilCollector() {
+  const pending = [];
+  return {
+    ctx: {
+      waitUntil(p) {
+        pending.push(Promise.resolve(p));
+      },
+    },
+    async flush() {
+      await Promise.all(pending.splice(0, pending.length));
+    },
+  };
+}
+
+async function callWorker(worker, env, url, init = {}) {
+  const collector = createWaitUntilCollector();
+  const req = new Request(url, init);
+  const res = await worker.fetch(req, env, collector.ctx);
+  await collector.flush();
+  return res;
+}
+
+test('CF Workers 基础与安全：健康检查、CSP Nonce 内嵌脚本无语法错误、Web Crypto TOTP 标准向量与防 SSRF', async () => {
+  const rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  assert.equal(await computeTotpCode(rfcSecret, 1), '287082');
+  const ok = await verifyTotpToken(rfcSecret, '287082', 59 * 1000, -1);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.step, 1);
+  const replay = await verifyTotpToken(rfcSecret, '287082', 59 * 1000, 1);
+  assert.equal(replay.valid, false);
+  assert.equal(replay.replayed, true);
+
+  const ssrfBlocked = await probeUrlHealth('http://169.254.169.254/latest/meta-data/', {
+    allowPrivate: false,
+  });
+  assert.equal(ssrfBlocked.healthy, false);
+
+  const db = createMockD1();
+  const worker = createWorkerHandler({ pbkdf2Iterations: 1000 });
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: 'StrongCfPassword#2026!',
+    ADMIN_PATH: '/console-cf',
+  };
+
+  try {
+    const health = await callWorker(worker, env, 'https://go.example.com/healthz');
+    assert.equal(health.status, 200);
+    assert.equal((await health.json()).runtime, 'cloudflare-workers');
+
+    const defaultAdmin = await callWorker(worker, env, 'https://go.example.com/admin');
+    assert.equal(defaultAdmin.status, 404);
+
+    const adminRes = await callWorker(worker, env, 'https://go.example.com/console-cf');
+    assert.equal(adminRes.status, 200);
+    assert.match(adminRes.headers.get('content-security-policy') || '', /script-src 'nonce-/);
+    const html = await adminRes.text();
+    const m = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+    assert.ok(m, '后台页面应包含内嵌 Nonce 脚本');
+    assert.doesNotThrow(() => new vm.Script(m[1]));
+  } finally {
+    db.close();
+  }
+});
+
+test('CF Workers 防入侵：弱密码锁死、D1 分布式防爆破锁 IP、2FA 两步验证与单条防篡改锁', async () => {
+  const dbWeak = createMockD1();
+  const workerWeak = createWorkerHandler({ pbkdf2Iterations: 1000 });
+  try {
+    const lockedRes = await callWorker(
+      workerWeak,
+      { DB: dbWeak, ADMIN_PASSWORD: 'password123', ADMIN_PATH: '/admin' },
+      'https://go.example.com/admin/api/login',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ShortLinkAdmin' },
+        body: JSON.stringify({ password: 'password123' }),
+      }
+    );
+    assert.equal(lockedRes.status, 503);
+  } finally {
+    dbWeak.close();
+  }
+
+  const db = createMockD1();
+  const worker = createWorkerHandler({ pbkdf2Iterations: 1000, maxLoginAttempts: 3, loginLockoutMs: 60_000 });
+  const env = { DB: db, ADMIN_PASSWORD: 'StrongCfPassword#2026!', ADMIN_PATH: '/admin' };
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+    'CF-Connecting-IP': '198.51.100.77',
+  };
+
+  try {
+    // 连续 3 次错密触发 D1 分布式 IP 锁定
+    for (let i = 1; i <= 3; i++) {
+      const r = await callWorker(worker, env, 'https://go.example.com/admin/api/login', {
+        method: 'POST',
+        headers: baseHeaders,
+        body: JSON.stringify({ password: 'wrong-' + i }),
+      });
+      assert.equal(r.status, i < 3 ? 401 : 429);
+    }
+
+    // 换正常 IP 登录并开启 2FA
+    const okLogin = await callWorker(worker, env, 'https://go.example.com/admin/api/login', {
+      method: 'POST',
+      headers: { ...baseHeaders, 'CF-Connecting-IP': '203.0.113.5' },
+      body: JSON.stringify({ password: 'StrongCfPassword#2026!' }),
+    });
+    assert.equal(okLogin.status, 200);
+    const cookie = (okLogin.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...baseHeaders, 'CF-Connecting-IP': '203.0.113.5', Cookie: cookie };
+
+    const setupData = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/security/totp/setup', {
+        method: 'POST',
+        headers: authed,
+      })
+    ).json();
+    const stepNow = Math.floor(Date.now() / 1000 / 30);
+    const enableRes = await callWorker(worker, env, 'https://go.example.com/admin/api/security/totp/enable', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        password: 'StrongCfPassword#2026!',
+        totp_code: await computeTotpCode(setupData.secret, stepNow),
+      }),
+    });
+    assert.equal(enableRes.status, 200);
+
+    // 仅凭正确密码不带 2FA 码被拒
+    const stolenPw = await callWorker(worker, env, 'https://go.example.com/admin/api/login', {
+      method: 'POST',
+      headers: { ...baseHeaders, 'CF-Connecting-IP': '203.0.113.9' },
+      body: JSON.stringify({ password: 'StrongCfPassword#2026!' }),
+    });
+    assert.equal(stolenPw.status, 401);
+  } finally {
+    db.close();
+  }
+});
+
+test('CF Workers 核心路由：独立 IP 去重且重复 IP 0 次 UPDATE 写库、多域名优先级、CF 自动绑域与 X 爬虫 302 分流', async () => {
+  const db = createMockD1();
+  const cfCalls = [];
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    cfCalls.push({ method: init.method || 'GET', url: s });
+    if (s.includes('/client/v4/zones')) {
+      return new Response(
+        JSON.stringify({ success: true, result: [{ id: 'zone-123', name: 'example.com' }] }),
+        { status: 200 }
+      );
+    }
+    if (s.includes('/workers/domains') && init.method === 'PUT') {
+      return new Response(JSON.stringify({ success: true, result: { id: 'cf-dom-999' } }), { status: 200 });
+    }
+    if (s.includes('/workers/domains/cf-dom-999') && init.method === 'DELETE') {
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    if (s === 'https://vip.example.com/healthz') {
+      return new Response(JSON.stringify({ status: 'ok' }), { status: 200 });
+    }
+    return new Response('OK', { status: 200 });
+  };
+
+  const worker = createWorkerHandler({ pbkdf2Iterations: 1000, fetchImpl: mockFetch });
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: 'StrongCfPassword#2026!',
+    ADMIN_PATH: '/admin',
+    PRIMARY_DOMAINS: 'main.example.com',
+    CF_API_TOKEN: 'mock-cf-token',
+    CF_ACCOUNT_ID: 'acc-123',
+    CF_WORKER_NAME: 'url-redirect',
+  };
+
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+    'CF-Connecting-IP': '203.0.113.1',
+  };
+
+  try {
+    const login = await callWorker(worker, env, 'https://main.example.com/admin/api/login', {
+      method: 'POST',
+      headers: baseHeaders,
+      body: JSON.stringify({ password: 'StrongCfPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...baseHeaders, Cookie: cookie };
+
+    // 1. 添加自定义域名 vip.example.com（自动调用 CF Custom Domains API）
+    const addDom = await callWorker(worker, env, 'https://main.example.com/admin/api/domains', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ domain: 'vip.example.com', note: 'VIP 专属' }),
+    });
+    assert.equal(addDom.status, 201);
+    const addDomJson = await addDom.json();
+    assert.equal(addDomJson.domain.https_status, 'active');
+    assert.equal(addDomJson.domain.cf_domain_id, 'cf-dom-999');
+
+    // 2. 创建通用路由 (*) 与专属域名路由 (vip.example.com) + X 爬虫分流 + 微信引导
+    await callWorker(worker, env, 'https://main.example.com/admin/api/links', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        domain: '*',
+        slug: 'go',
+        url: 'https://global-target.example.org/app',
+        twitter_bot_url: 'https://card.example.net/cover',
+        wechat_tip: true,
+      }),
+    });
+    await callWorker(worker, env, 'https://main.example.com/admin/api/links', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        domain: 'vip.example.com',
+        slug: 'go',
+        url: 'https://vip-target.example.org/app',
+      }),
+    });
+
+    // 3. 验证多域名优先级 + 附加参数透传
+    const hitMain = await callWorker(worker, env, 'https://main.example.com/go?ref=123', {
+      headers: { 'CF-Connecting-IP': '198.51.100.10' },
+    });
+    assert.equal(hitMain.status, 302);
+    assert.equal(hitMain.headers.get('location'), 'https://global-target.example.org/app?ref=123');
+
+    const hitVip = await callWorker(worker, env, 'https://vip.example.com/go', {
+      headers: { 'CF-Connecting-IP': '198.51.100.10' },
+    });
+    assert.equal(hitVip.status, 302);
+    assert.equal(hitVip.headers.get('location'), 'https://vip-target.example.org/app');
+
+    // 4. 验证同一 IP 再连续点击 5 次 main.example.com/go -> clicks 保持 1，且 0 次额外 UPDATE links 写入！
+    const updatesBeforeRepeat = db.metrics.linkClickUpdates;
+    for (let i = 0; i < 5; i++) {
+      await callWorker(worker, env, 'https://main.example.com/go', {
+        headers: { 'CF-Connecting-IP': '198.51.100.10' },
+      });
+    }
+    assert.equal(db.metrics.linkClickUpdates, updatesBeforeRepeat, '重复 IP 访问不得执行 UPDATE links 写库');
+
+    // 5. 验证 Twitterbot 单独 302 且 0 写库、不计点击
+    const writesBeforeBot = db.metrics.totalWrites;
+    const botRes = await callWorker(worker, env, 'https://main.example.com/go?src=x', {
+      headers: {
+        'User-Agent': 'Twitterbot/1.0',
+        Accept: 'text/html',
+        'CF-Connecting-IP': '199.16.156.10',
+      },
+    });
+    assert.equal(botRes.status, 302);
+    assert.equal(botRes.headers.get('location'), 'https://card.example.net/cover?src=x');
+    assert.equal(db.metrics.totalWrites, writesBeforeBot, 'Twitterbot 抓取应完全 0 D1 写库');
+
+    // 6. 验证微信内置浏览器引导页脚本合法
+    const wxRes = await callWorker(worker, env, 'https://main.example.com/go', {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (iPhone) MicroMessenger/8.0.50',
+        'CF-Connecting-IP': '198.51.100.20',
+      },
+    });
+    assert.equal(wxRes.status, 200);
+    const wxHtml = await wxRes.text();
+    assert.ok(wxHtml.includes('在默认浏览器中打开'));
+    const wxScript = wxHtml.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+    assert.doesNotThrow(() => new vm.Script(wxScript[1]));
+
+    // 7. 删专属路由后删自定义域名，触发 CF 自动解绑
+    await callWorker(worker, env, 'https://main.example.com/admin/api/links', {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ domain: 'vip.example.com', slug: 'go' }),
+    });
+    const delDom = await callWorker(worker, env, 'https://main.example.com/admin/api/domains', {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ domain: 'vip.example.com' }),
+    });
+    assert.equal(delDom.status, 200);
+    assert.ok(cfCalls.some((c) => c.method === 'DELETE' && c.url.includes('cf-dom-999')));
+  } finally {
+    db.close();
+  }
+});
+
+test('CF Workers Cron 自动巡检故障切换与兼容 Docker 版 JSON 备份导入', async () => {
+  const db = createMockD1();
+  let line1Ok = false;
+  const mockFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('line1.example.org')) {
+      return line1Ok ? new Response('OK', { status: 200 }) : new Response('Forbidden', { status: 403 });
+    }
+    return new Response('OK', { status: 200 });
+  };
+
+  const worker = createWorkerHandler({ pbkdf2Iterations: 1000, fetchImpl: mockFetch });
+  const env = { DB: db, ADMIN_PASSWORD: 'StrongCfPassword#2026!', ADMIN_PATH: '/admin' };
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+    'CF-Connecting-IP': '203.0.113.1',
+  };
+
+  try {
+    const login = await callWorker(worker, env, 'https://go.example.com/admin/api/login', {
+      method: 'POST',
+      headers: baseHeaders,
+      body: JSON.stringify({ password: 'StrongCfPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...baseHeaders, Cookie: cookie };
+
+    // 使用与 Docker 版一致的备份格式导入多备用链
+    const imp = await callWorker(worker, env, 'https://go.example.com/admin/api/import', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        links: [
+          {
+            domain: '*',
+            slug: 'dl',
+            targets: [{ url: 'https://line1.example.org/dl' }, { url: 'https://line2.example.org/dl' }],
+            clicks: 99,
+            locked: 1,
+            smart_route: 1,
+          },
+        ],
+      }),
+    });
+    assert.equal((await imp.json()).imported, 1);
+
+    // 触发 Cloudflare Cron 定时巡检 -> line1 报 403 -> 自动无缝切至 line2
+    const collector = createWaitUntilCollector();
+    await worker.scheduled({ cron: '*/3 * * * *' }, env, collector.ctx);
+    await collector.flush();
+
+    const hitAfterFailover = await callWorker(worker, env, 'https://go.example.com/dl');
+    assert.equal(hitAfterFailover.status, 302);
+    assert.equal(hitAfterFailover.headers.get('location'), 'https://line2.example.org/dl');
+
+    // 验证多备用池在浏览器 Accept: text/html 下输出测速页脚本无语法错误
+    line1Ok = true;
+    await callWorker(worker, env, 'https://go.example.com/admin/api/health-check', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ slug: 'dl' }),
+    });
+    const raceRes = await callWorker(worker, env, 'https://go.example.com/dl', {
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+    });
+    assert.equal(raceRes.status, 200);
+    const raceHtml = await raceRes.text();
+    const m = raceHtml.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+    assert.ok(m);
+    assert.doesNotThrow(() => new vm.Script(m[1]));
+  } finally {
+    db.close();
+  }
+});

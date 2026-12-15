@@ -1,0 +1,23 @@
+# Cloudflare Workers + D1 无服务器版配置模板
+# 提示：真实部署时请复制为 wrangler.local.toml（已被 .gitignore 忽略）并填入你自己的 database_id，
+#       强密码等敏感密钥请务必通过 `wrangler secret put ADMIN_PASSWORD` 加密存入云端！
+
+name = "url-redirect"
+main = "src/worker.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[vars]
+ADMIN_PATH = "/admin"
+PRIMARY_DOMAINS = ""
+ADMIN_IP_ALLOWLIST = ""
+HEALTH_CHECK_INTERVAL_SEC = "180"
+
+# 每 3 分钟自动巡检多备用链接存活并无缝故障切换（如在后台关闭或调大周期会自动按设定节流）
+[triggers]
+crons = ["*/3 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "url-redirect-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"

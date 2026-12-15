@@ -1,0 +1,2307 @@
+/**
+ * Cloudflare Workers 无服务器版前端页面渲染模块
+ * 包含：前台状态/404页、微信/QQ 引导页、客户端并发极速测速选线页、可视化管理后台 SPA
+ * 注意：内嵌 <script> 严格使用 CSP Nonce，且杜绝模板字符串内裸 \n / \/ 转义问题
+ */
+
+export function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function generateNonce() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+export function renderLandingOr404({ host, isRoot, slug }) {
+  const status = isRoot ? 200 : 404;
+  const title = isRoot ? host : '未找到该链接 (404)';
+  const heading = isRoot ? host : '链接不存在或已停用';
+  const desc = isRoot
+    ? '域名跳转服务运行正常（Cloudflare 全球边缘无服务器驱动）。'
+    : `未找到路径 "/${escapeHtml(slug)}" 对应的跳转规则，请检查链接拼写是否正确。`;
+
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #f8fafc;
+      color: #0f172a;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      padding: 24px;
+    }
+    .card {
+      max-width: 440px;
+      width: 100%;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 36px 32px;
+      text-align: center;
+      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      background: ${isRoot ? '#eff6ff' : '#fef2f2'};
+      color: ${isRoot ? '#2563eb' : '#dc2626'};
+      font-weight: 700;
+      font-size: 18px;
+      margin-bottom: 16px;
+    }
+    h1 { font-size: 20px; font-weight: 600; margin-bottom: 10px; word-break: break-all; }
+    p { font-size: 14px; color: #64748b; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${isRoot ? 'OK' : '404'}</div>
+    <h1>${escapeHtml(heading)}</h1>
+    <p>${desc}</p>
+  </div>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    },
+  });
+}
+
+export function renderWechatGuideResponse(currentUrl) {
+  const nonce = generateNonce();
+  const safeUrlJson = JSON.stringify(currentUrl).replace(/</g, '\\u003c');
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>请在浏览器中打开</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .arrow-bar {
+      width: 100%;
+      text-align: right;
+      padding: 4px 12px 18px;
+      font-size: 16px;
+      font-weight: 600;
+      color: #38bdf8;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 16px;
+      max-width: 420px;
+      width: 100%;
+      padding: 28px 24px;
+      margin-top: 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+    }
+    h1 { font-size: 20px; margin-bottom: 14px; color: #fff; }
+    .step {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+      font-size: 15px;
+      color: #cbd5e1;
+      line-height: 1.5;
+    }
+    .num {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .copy-btn {
+      margin-top: 16px;
+      width: 100%;
+      padding: 11px 16px;
+      border-radius: 10px;
+      border: none;
+      background: #2563eb;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tip { margin-top: 10px; font-size: 12px; color: #94a3b8; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="arrow-bar">点击右上角 ··· 在浏览器打开 ↗</div>
+  <div class="card">
+    <h1>为保障顺畅访问与下载</h1>
+    <div class="step"><span class="num">1</span><span>点击屏幕右上角的 <strong>···</strong> 菜单按钮</span></div>
+    <div class="step"><span class="num">2</span><span>选择 <strong>「在默认浏览器中打开」</strong> 即可立即进入</span></div>
+    <button id="copyUrlBtn" class="copy-btn" type="button">或者点此复制链接到浏览器打开</button>
+    <div id="copyTip" class="tip"></div>
+  </div>
+  <script nonce="${nonce}">
+    (function () {
+      var target = ${safeUrlJson};
+      document.getElementById('copyUrlBtn').onclick = function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(target).then(function () {
+            document.getElementById('copyTip').textContent = '已复制成功！请打开系统浏览器粘贴访问';
+          }).catch(function () {
+            window.prompt('请手动复制链接:', target);
+          });
+        } else {
+          window.prompt('请手动复制链接:', target);
+        }
+      };
+    })();
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'`,
+    },
+  });
+}
+
+export function renderSmartRouteResponse(candidateUrls) {
+  const nonce = generateNonce();
+  const safeCandidatesJson = JSON.stringify(candidateUrls).replace(/</g, '\\u003c');
+  const primaryEscaped = escapeHtml(candidateUrls[0]);
+
+  const preconnectTags = candidateUrls
+    .slice(0, 4)
+    .map((u) => {
+      try {
+        const ori = escapeHtml(new URL(u).origin);
+        return `<link rel="dns-prefetch" href="${ori}" /><link rel="preconnect" href="${ori}" crossorigin />`;
+      } catch {
+        return '';
+      }
+    })
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  ${preconnectTags}
+  <noscript><meta http-equiv="refresh" content="0;url=${primaryEscaped}" /></noscript>
+  <title>正在进入...</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #f8fafc;
+      color: #334155;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      padding: 24px;
+    }
+    .hidden { display: none !important; }
+    .spinner {
+      width: 32px;
+      height: 32px;
+      border: 3px solid #e2e8f0;
+      border-top-color: #2563eb;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      margin-bottom: 14px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .status-txt { font-size: 14px; color: #64748b; }
+    .manual-box {
+      margin-top: 22px;
+      max-width: 360px;
+      width: 100%;
+      text-align: center;
+    }
+    .manual-tip { font-size: 12px; color: #94a3b8; margin-bottom: 10px; }
+    .line-btn {
+      display: block;
+      width: 100%;
+      padding: 10px 14px;
+      margin-bottom: 8px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      color: #2563eb;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 500;
+    }
+  </style>
+</head>
+<body>
+  <div id="loadingBox" class="hidden" style="display:flex;flex-direction:column;align-items:center;">
+    <div class="spinner"></div>
+    <div class="status-txt">正在为您优选最快可用线路...</div>
+  </div>
+  <div id="manualLines" class="manual-box hidden">
+    <div class="manual-tip">若当前网络较慢未自动跳转，可点击下方备用线路直达：</div>
+    <div id="lineBtns"></div>
+  </div>
+  <script nonce="${nonce}">
+    (function () {
+      var urls = ${safeCandidatesJson};
+      var jumped = false;
+      function go(target) {
+        if (jumped) return;
+        jumped = true;
+        window.location.replace(target);
+      }
+      if (!urls || urls.length === 0) return;
+      if (urls.length === 1 || typeof window.fetch !== 'function' || typeof window.AbortController !== 'function') {
+        go(urls[0]);
+        return;
+      }
+
+      setTimeout(function () {
+        if (!jumped) document.getElementById('loadingBox').classList.remove('hidden');
+      }, 350);
+
+      var listEl = document.getElementById('lineBtns');
+      var pool = urls.slice(0, 6);
+      pool.forEach(function (u, idx) {
+        var a = document.createElement('a');
+        a.className = 'line-btn';
+        a.href = u;
+        a.rel = 'noopener noreferrer';
+        a.textContent = '点击进入备用线路 ' + (idx + 1);
+        listEl.appendChild(a);
+      });
+      setTimeout(function () {
+        if (!jumped) document.getElementById('manualLines').classList.remove('hidden');
+      }, 1200);
+
+      var fallbackTimer = setTimeout(function () {
+        go(urls[0]);
+      }, 3000);
+
+      var controllers = [];
+      var failed = 0;
+
+      pool.forEach(function (u) {
+        var ctrl = new AbortController();
+        controllers.push(ctrl);
+        fetch(u, {
+          method: 'GET',
+          mode: 'no-cors',
+          cache: 'no-store',
+          credentials: 'omit',
+          redirect: 'follow',
+          signal: ctrl.signal
+        }).then(function () {
+          if (jumped) return;
+          clearTimeout(fallbackTimer);
+          controllers.forEach(function (c) {
+            try { c.abort(); } catch (e) {}
+          });
+          go(u);
+        }).catch(function () {
+          failed++;
+          if (!jumped && failed >= pool.length) {
+            clearTimeout(fallbackTimer);
+            go(urls[0]);
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src https: http:; img-src 'self' data: https: http:; base-uri 'none'; frame-ancestors 'none'`,
+    },
+  });
+}
+
+export function renderAdminHtmlResponse(adminPath) {
+  const nonce = generateNonce();
+  const safeApiBaseJson = JSON.stringify(adminPath + '/api').replace(/</g, '\\u003c');
+
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>短链接路由管理后台 (Cloudflare 无服务器版)</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --danger: #dc2626;
+      --danger-bg: #fef2f2;
+      --success: #16a34a;
+      --success-bg: #dcfce7;
+      --warn-bg: #fef9c3;
+      --warn-text: #854d0e;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .hidden { display: none !important; }
+    button, input, select, textarea { font-family: inherit; font-size: 14px; }
+
+    .navbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 24px;
+      height: 60px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: #f97316;
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+    }
+    .domain-pill {
+      font-weight: 500;
+      font-size: 12px;
+      background: #fff7ed;
+      color: #c2410c;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid #fed7aa;
+    }
+    .nav-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-weight: 500;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-outline { background: #fff; border-color: var(--border); color: var(--text); }
+    .btn-outline:hover:not(:disabled) { background: #f8fafc; border-color: #cbd5e1; }
+    .btn-danger-ghost { background: transparent; color: var(--danger); padding: 5px 8px; }
+    .btn-danger-ghost:hover:not(:disabled) { background: var(--danger-bg); }
+    .btn-sm { padding: 5px 10px; font-size: 13px; border-radius: 6px; }
+    .link-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      font-size: 12px;
+      color: var(--primary);
+      cursor: pointer;
+    }
+    .link-btn:hover { text-decoration: underline; }
+
+    .container { max-width: 1220px; margin: 24px auto; padding: 0 20px 48px; }
+    .center-wrap {
+      min-height: calc(100vh - 80px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .auth-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 32px;
+      width: 100%;
+      max-width: 440px;
+      box-shadow: 0 8px 28px rgba(15, 23, 42, 0.05);
+    }
+    .auth-card h2 { font-size: 20px; margin-bottom: 6px; }
+    .auth-sub { color: var(--muted); font-size: 13px; margin-bottom: 22px; line-height: 1.6; }
+    .lock-alert {
+      background: var(--danger-bg);
+      border: 1px solid #fecaca;
+      color: #991b1b;
+      padding: 14px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    code {
+      background: #f1f5f9;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+    .stat-label { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+    .stat-value { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+    .stat-extra { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+    .toolbar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+    }
+    .toolbar-left { display: flex; flex-wrap: wrap; gap: 10px; flex: 1; min-width: 240px; }
+    .search-box { flex: 1; min-width: 200px; max-width: 340px; }
+    .input, .select, .textarea {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #fff;
+      color: var(--text);
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    .textarea {
+      resize: vertical;
+      min-height: 92px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre;
+    }
+    .input:focus, .select:focus, .textarea:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+
+    .table-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th {
+      background: #f8fafc;
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 12px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    td {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: #fcfdff; }
+    tr.row-disabled td { opacity: 0.6; }
+
+    .slug-cell { display: flex; align-items: center; gap: 8px; font-weight: 600; flex-wrap: wrap; }
+    .slug-link {
+      color: var(--primary);
+      text-decoration: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 14px;
+      word-break: break-all;
+    }
+    .slug-link:hover { text-decoration: underline; }
+    .url-row-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .url-text {
+      max-width: 330px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #334155;
+      font-size: 13px;
+    }
+    .note-text { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .tag-302 { background: #eff6ff; color: #1d4ed8; }
+    .tag-301 { background: var(--warn-bg); color: var(--warn-text); }
+    .tag-locked { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; font-size: 11px; padding: 1px 6px; }
+    .tag-safe { background: var(--success-bg); color: #15803d; font-size: 11px; padding: 1px 7px; }
+    .tag-failover { background: #fef9c3; color: #854d0e; border: 1px solid #fde047; font-size: 11px; padding: 1px 7px; }
+    .tag-dead { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; font-size: 11px; padding: 1px 7px; }
+    .tag-domain { background: #f3e8ff; color: #7e22ce; border: 1px solid #e9d5ff; font-size: 11px; padding: 1px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .tag-xcard { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; font-size: 11px; padding: 1px 7px; }
+    .clicks-num { font-weight: 700; font-size: 14px; }
+    .time-sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
+
+    .switch { position: relative; display: inline-block; width: 38px; height: 22px; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background: #cbd5e1;
+      border-radius: 999px;
+      transition: 0.2s;
+    }
+    .slider:before {
+      content: "";
+      position: absolute;
+      height: 16px;
+      width: 16px;
+      left: 3px;
+      bottom: 3px;
+      background: #fff;
+      border-radius: 50%;
+      transition: 0.2s;
+    }
+    .switch input:checked + .slider { background: var(--success); }
+    .switch input:checked + .slider:before { transform: translateX(16px); }
+    .switch input:disabled + .slider { opacity: 0.45; cursor: not-allowed; }
+
+    .empty-state { padding: 56px 24px; text-align: center; color: var(--muted); }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 50;
+    }
+    .modal {
+      background: var(--surface);
+      border-radius: 16px;
+      width: 100%;
+      max-width: 580px;
+      max-height: 90vh;
+      overflow-y: auto;
+      padding: 24px;
+      box-shadow: 0 20px 45px rgba(15, 23, 42, 0.18);
+    }
+    .modal-lg { max-width: 760px; }
+    dialog.native-dialog {
+      border: none;
+      margin: auto;
+      padding: 24px;
+      color: var(--text);
+    }
+    dialog.native-dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog.native-dialog::backdrop {
+      background: rgba(15, 23, 42, 0.45);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+    }
+    .modal-header h3, .modal-header h1 { font-size: 18px; font-weight: 700; }
+    .form-group { margin-bottom: 16px; }
+    .form-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 500;
+      font-size: 13px;
+      margin-bottom: 6px;
+    }
+    .slug-input-group {
+      display: flex;
+      align-items: stretch;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: #fff;
+    }
+    .slug-input-group:focus-within {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    .slug-prefix {
+      background: #f8fafc;
+      color: var(--muted);
+      padding: 9px 10px;
+      border-right: 1px solid var(--border);
+      font-size: 13px;
+      white-space: nowrap;
+      user-select: none;
+    }
+    .slug-input-group input {
+      border: none;
+      outline: none;
+      padding: 9px 12px;
+      flex: 1;
+      min-width: 0;
+    }
+    .form-hint { font-size: 12px; color: var(--muted); margin-top: 5px; line-height: 1.5; }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; }
+    .modal-footer { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+
+    .target-health-list {
+      margin-top: 8px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #f8fafc;
+      max-height: 160px;
+      overflow-y: auto;
+      font-size: 12px;
+    }
+    .target-health-item {
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      align-items: center;
+    }
+    .target-health-item:last-child { border-bottom: none; }
+
+    .sec-box {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      background: #f8fafc;
+      margin-bottom: 18px;
+    }
+    .domain-list {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fff;
+      overflow: hidden;
+    }
+    .domain-item {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .domain-item:last-child { border-bottom: none; }
+    .domain-item-main { min-width: 220px; flex: 1; }
+    .domain-item-host {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 14px;
+    }
+    .domain-item-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .domain-item-ops { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .audit-list {
+      max-height: 300px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fff;
+    }
+    .audit-item {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .audit-item:last-child { border-bottom: none; }
+    .audit-top { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; margin-bottom: 3px; }
+    .audit-detail { color: #334155; word-break: break-all; }
+    .audit-meta { color: var(--muted); margin-top: 2px; }
+
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: #0f172a;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.15);
+      z-index: 100;
+    }
+    .toast.error { background: var(--danger); }
+
+    @media (max-width: 640px) {
+      .navbar { padding: 0 14px; }
+      .domain-pill { display: none; }
+      .container { padding: 0 12px 36px; margin-top: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="navbar">
+    <div class="brand">
+      <span class="brand-icon">☁</span>
+      <span>域名跳转管理后台</span>
+      <span id="domainBadge" class="domain-pill">Cloudflare 无服务器</span>
+    </div>
+    <div id="navActions" class="nav-actions hidden">
+      <button id="domainsBtn" class="btn btn-outline btn-sm" type="button">域名与 HTTPS</button>
+      <button id="securityBtn" class="btn btn-outline btn-sm" type="button">安全与日志</button>
+      <button id="exportBtn" class="btn btn-outline btn-sm" type="button">导出备份</button>
+      <button id="importBtn" class="btn btn-outline btn-sm" type="button">导入</button>
+      <input id="importFileInput" type="file" accept=".json,application/json" class="hidden" />
+      <button id="logoutBtn" class="btn btn-outline btn-sm" type="button">退出</button>
+    </div>
+  </header>
+
+  <section id="lockedView" class="center-wrap hidden">
+    <div class="auth-card">
+      <h2>后台已安全锁定</h2>
+      <p class="auth-sub">为防止默认密码或弱口令导致后台被入侵，系统已自动阻断所有登录请求。</p>
+      <div class="lock-alert">
+        请通过 <code>wrangler secret put ADMIN_PASSWORD</code> 在 Cloudflare Workers 中设置至少 <strong>8 位</strong>的强密码（禁止使用 <code>admin123</code>、<code>12345678</code> 等常见弱口令）。
+      </div>
+    </div>
+  </section>
+
+  <section id="loginView" class="center-wrap hidden">
+    <div class="auth-card">
+      <h2>管理员登录</h2>
+      <p class="auth-sub">请输入后台管理密码（连续输错 5 次将在全网边缘节点锁定当前 IP 15 分钟）</p>
+      <form id="loginForm">
+        <div class="form-group">
+          <label class="form-label" for="passwordInput">后台管理密码</label>
+          <input id="passwordInput" type="password" class="input" placeholder="请输入管理密码" required autocomplete="current-password" />
+        </div>
+        <div id="loginTotpGroup" class="form-group hidden">
+          <label class="form-label" for="loginTotpInput">两步验证动态口令 (2FA)</label>
+          <input id="loginTotpInput" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" class="input" placeholder="手机身份验证器 6 位数字" autocomplete="one-time-code" />
+        </div>
+        <button id="loginSubmitBtn" type="submit" class="btn btn-primary" style="width: 100%; padding: 10px;">登 录</button>
+      </form>
+    </div>
+  </section>
+
+  <main id="dashboardView" class="container hidden">
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">自定义路由总数</div>
+        <div id="statTotalLinks" class="stat-value">0</div>
+        <div id="statActiveLinks" class="stat-extra">启用中 0 条 · 已加锁 0 条</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">链接健康与自动切换</div>
+        <div id="statHealthStatus" class="stat-value" style="font-size: 19px; padding-top: 4px;">待巡检</div>
+        <div id="statHealthExtra" class="stat-extra">Cron 定时检测失效域名并切换备用</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">累计独立 IP 点击量</div>
+        <div id="statTotalClicks" class="stat-value">0</div>
+        <div class="stat-extra">同一 IP 重复点击 0 写入且不重复计数</div>
+      </div>
+      <div class="stat-card" style="cursor: pointer;" id="securityStatCard" title="点击查看安全防护设置与操作审计日志">
+        <div class="stat-label">防篡改安全状态（点击查看日志）</div>
+        <div id="statSecStatus" class="stat-value" style="font-size: 19px; padding-top: 4px;">检测中...</div>
+        <div id="statSecExtra" class="stat-extra">0 源站 IP · 查看近期登录与自动切换日志</div>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <div class="search-box">
+          <input id="searchInput" type="search" class="input" placeholder="搜索路径、域名、目标网址或备注..." />
+        </div>
+        <select id="domainFilterSelect" class="select" style="width: auto; min-width: 145px;">
+          <option value="all">全部生效域名</option>
+          <option value="*">全部通用 (*)</option>
+        </select>
+        <select id="healthFilterSelect" class="select" style="width: auto; min-width: 145px;">
+          <option value="all">全部健康状态</option>
+          <option value="abnormal">仅看失效 / 已切备用</option>
+          <option value="multi">仅看多备用池路由</option>
+        </select>
+        <select id="copyDomainSelect" class="select hidden" title="选择复制通用短链时使用的自定义域名" style="width: auto; min-width: 170px;"></select>
+      </div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <button id="checkAllHealthBtn" class="btn btn-outline" type="button">立即检测存活</button>
+        <button id="refreshBtn" class="btn btn-outline" type="button">刷新</button>
+        <button id="createBtn" class="btn btn-primary" type="button">+ 新建自定义跳转</button>
+      </div>
+    </div>
+
+    <div class="table-card">
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>自定义路径</th>
+              <th>当前生效目标地址 / 备用池状态</th>
+              <th>跳转方式</th>
+              <th>访问统计 (点击 / 最近访问)</th>
+              <th>启用</th>
+              <th style="text-align: right;">防篡改 / 操作</th>
+            </tr>
+          </thead>
+          <tbody id="linksTableBody"></tbody>
+        </table>
+      </div>
+      <div id="emptyState" class="empty-state hidden">
+        暂无跳转规则，点击右上角「+ 新建自定义跳转」添加第一条短链接吧！
+      </div>
+    </div>
+  </main>
+
+  <!-- 新建 / 编辑短链弹窗 -->
+  <div id="linkModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modalTitle">新建自定义跳转</h3>
+        <button id="closeModalBtn" class="btn btn-outline btn-sm" type="button">✕</button>
+      </div>
+      <form id="linkForm">
+        <input id="editOldSlug" type="hidden" />
+        <input id="editOldDomain" type="hidden" />
+
+        <div class="form-group">
+          <div class="form-label">
+            <label for="domainSelect">生效域名</label>
+            <button id="manageDomainsShortcutBtn" type="button" class="link-btn">+ 管理自定义 HTTPS 域名</button>
+          </div>
+          <select id="domainSelect" class="select">
+            <option value="*">全部已绑定域名通用 (*)</option>
+          </select>
+          <div class="form-hint">选择「全部通用 (*)」则所有已绑定域名访问该路径都生效；也可指定某个自定义域名独立跳转不同地址。</div>
+        </div>
+
+        <div class="form-group">
+          <div class="form-label">
+            <label for="slugInput">自定义路径后缀 *</label>
+            <button id="randomSlugBtn" type="button" class="link-btn">随机生成短码</button>
+          </div>
+          <div class="slug-input-group">
+            <span id="slugOriginPrefix" class="slug-prefix"></span>
+            <input id="slugInput" type="text" placeholder="例如 abc 或 download（填 @ 代表域名首页）" required />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <div class="form-label">
+            <label for="urlInput">目标跳转网址（支持填多个备用网址，每行 1 个）*</label>
+            <span id="candidateCountHint" style="font-size: 12px; color: var(--primary); font-weight: 400;">共 1 个网址</span>
+          </div>
+          <textarea id="urlInput" class="textarea" rows="4" placeholder="https://主域名.cloudfront.net/download?channel=xxx&#10;https://备用域名1.cloudfront.net/download?channel=xxx" required></textarea>
+          <div class="form-hint">按从上到下优先级生效：默认使用第 1 个正常网址；Cloudflare Cron 自动定时检测，一旦失效立即无缝切换至下一个正常网址！</div>
+          <div id="editTargetsHealthBox" class="target-health-list hidden"></div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="statusCodeSelect">跳转类型</label>
+          <select id="statusCodeSelect" class="select">
+            <option value="302">302 临时跳转（强烈推荐：自动切换备用链接后全网立即生效，不被浏览器缓存）</option>
+            <option value="301">301 永久跳转（仅适合永不更换的固定网址，浏览器会缓存旧地址）</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="noteInput">备注说明（选填）</label>
+          <input id="noteInput" type="text" class="input" placeholder="例如：渠道包下载主备池 / 落地页" maxlength="200" />
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="twitterBotUrlInput">X / Twitter 爬虫专用 302 地址（选填，用于卡片显示指定域名）</label>
+          <input id="twitterBotUrlInput" type="text" class="input" placeholder="例如：https://card.yourdomain.com/page（留空则不区分爬虫）" maxlength="2048" />
+          <div class="form-hint">仅当 X / Twitter 抓取卡片爬虫 (Twitterbot) 访问时单独返回 302 到此地址（0 写库、不计点击）；真实用户仍照常跳转上方目标网址。</div>
+        </div>
+
+        <div class="form-group checkbox-row">
+          <input id="smartRouteCheckbox" type="checkbox" checked style="width: 16px; height: 16px;" />
+          <label for="smartRouteCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">开启「客户端极速测速选线」（填多个备用网址时，由访客浏览器现场并发挑选当地最快可用线路）</label>
+        </div>
+
+        <div class="form-group checkbox-row">
+          <input id="wechatTipCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
+          <label for="wechatTipCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">微信 / QQ 内打开时提示「在系统浏览器中打开」</label>
+        </div>
+
+        <div class="form-group checkbox-row">
+          <input id="lockLinkCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
+          <label for="lockLinkCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">保存后开启「防篡改锁」（禁止人工误改或删除，不影响系统自动切换备用池）</label>
+        </div>
+
+        <div id="editExtraOptions" class="form-group checkbox-row hidden">
+          <input id="resetClicksCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
+          <label for="resetClicksCheckbox" style="font-size: 13px; color: #475569; cursor: pointer;">同时清零该链接的历史点击统计</label>
+        </div>
+
+        <div class="modal-footer">
+          <button id="cancelModalBtn" class="btn btn-outline" type="button">取消</button>
+          <button id="saveLinkBtn" class="btn btn-primary" type="submit">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 安全中心、自动巡检设置与操作审计日志弹窗 -->
+  <div id="securityModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3>安全中心、自动巡检与审计日志</h3>
+        <button id="closeSecurityModalBtn" class="btn btn-outline btn-sm" type="button">✕</button>
+      </div>
+
+      <div class="sec-box">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+          <div>
+            <div style="font-weight: 700; font-size: 15px;">链接失效自动巡检频率（Cloudflare Cron）</div>
+            <div style="font-size: 12px; color: var(--muted); margin-top: 2px;">
+              由 Cloudflare 边缘定时任务自动检测所有启用链接存活（零文件流下载），发现失效立即切换至正常备用网址。
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            <select id="patrolIntervalSelect" class="select" style="width: auto; padding: 6px 10px; font-size: 13px;">
+              <option value="180">每 3 分钟巡检一次 (推荐)</option>
+              <option value="300">每 5 分钟巡检一次</option>
+              <option value="600">每 10 分钟巡检一次</option>
+              <option value="1800">每 30 分钟巡检一次</option>
+              <option value="0">关闭后台自动巡检</option>
+            </select>
+            <button id="savePatrolConfigBtn" type="button" class="btn btn-primary btn-sm">保存频率</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sec-box">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+          <div>
+            <div style="font-weight: 700; font-size: 15px;">两步验证 (2FA 手机动态口令) <span id="totpBadge" class="tag"></span></div>
+            <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">
+              开启后，即使后台密码意外泄露，没有你手机验证器上每 30 秒刷新一次的 6 位验证码也绝对无法登录后台。
+            </div>
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <button id="startSetup2faBtn" type="button" class="btn btn-primary btn-sm hidden">开启两步验证</button>
+            <button id="showDisable2faBtn" type="button" class="btn btn-outline btn-sm hidden">关闭两步验证</button>
+            <button id="logoutAllDevicesBtn" type="button" class="btn btn-outline btn-sm">踢出所有登录设备</button>
+          </div>
+        </div>
+
+        <form id="enable2faForm" class="hidden" style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);">
+          <div style="font-size: 13px; margin-bottom: 10px; line-height: 1.6;">
+            1. 打开手机身份验证器 App（Microsoft Authenticator / Google Authenticator / iOS 密码），选择「手动输入密钥」：<br />
+            密钥：<code id="totpSecretDisplay" style="font-size: 14px; font-weight: 700; color: #1d4ed8;"></code>
+            <button id="copyTotpSecretBtn" type="button" class="link-btn" style="margin-left: 8px;">复制密钥</button>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 10px;">
+            <input id="enable2faPw" type="password" class="input" placeholder="输入当前后台登录密码" required />
+            <input id="enable2faCode" type="text" inputmode="numeric" maxlength="6" class="input" placeholder="输入手机显示的 6 位验证码" required />
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">验证并正式启用 2FA</button>
+        </form>
+
+        <form id="disable2faForm" class="hidden" style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);">
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 10px;">
+            <input id="disable2faPw" type="password" class="input" placeholder="输入当前后台登录密码" required />
+            <input id="disable2faCode" type="text" inputmode="numeric" maxlength="6" class="input" placeholder="输入当前手机 6 位验证码" required />
+          </div>
+          <button type="submit" class="btn btn-danger-ghost btn-sm" style="border: 1px solid #fecaca;">确认关闭两步验证</button>
+        </form>
+      </div>
+
+      <div>
+        <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">最近 100 条后台登录、自动故障切换与链接修改记录</div>
+        <div id="auditListWrap" class="audit-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 自定义域名与 Cloudflare 边缘自动 HTTPS 管理原生弹窗 -->
+  <dialog id="domainsModal" class="native-dialog modal modal-lg" aria-labelledby="domainsModalTitle" closedby="any">
+    <div class="modal-header">
+      <h1 id="domainsModalTitle">自定义域名与 Cloudflare 自动 HTTPS</h1>
+      <button id="closeDomainsModalBtn" class="btn btn-outline btn-sm" type="button" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="sec-box">
+      <div style="font-weight: 700; font-size: 14px; margin-bottom: 6px;">Cloudflare 无服务器边缘域名绑定说明（0 源站 IP）</div>
+      <div id="cfDomainGuideText" style="font-size: 12px; color: #334155; line-height: 1.7;">
+        1. 本服务直接运行在 Cloudflare 全球边缘节点，没有任何源站 IP 可泄露，并自动享有免费 Edge HTTPS 证书。<br />
+        2. 在下方添加你的自定义域名后，在 Cloudflare 控制台进入本 Worker 的 <strong>Settings -> Domains &amp; Routes -> Add Custom Domain</strong> 添加该域名（若已配置 CF API Token，系统会自动完成一键绑定），即可秒级开启 HTTPS。
+      </div>
+    </div>
+
+    <form id="addDomainForm" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px;">
+      <input id="newDomainInput" type="text" class="input" style="flex: 2; min-width: 200px;" placeholder="输入新域名，例如 go.yourdomain.com" required autofocus />
+      <input id="newDomainNoteInput" type="text" class="input" style="flex: 1; min-width: 140px;" placeholder="备注（选填）" maxlength="120" />
+      <button id="addDomainSubmitBtn" type="submit" class="btn btn-primary">+ 添加域名</button>
+    </form>
+
+    <div>
+      <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">已绑定域名列表</div>
+      <div id="domainsListWrap" class="domain-list"></div>
+    </div>
+  </dialog>
+
+  <div id="toastEl" class="toast hidden"></div>
+
+  <script nonce="${nonce}">
+    (function () {
+      var API_BASE = ${safeApiBaseJson};
+      var LF = String.fromCharCode(10);
+      var origin = window.location.origin;
+      var allLinks = [];
+      var allDomains = [];
+      var cfAutoBindEnabled = false;
+      var selectedCopyDomain = '';
+      var currentPatrolInterval = 180;
+      var toastTimer = null;
+      var sessionRequiresTotp = false;
+
+      document.getElementById('domainBadge').textContent = window.location.host + ' · CF 边缘';
+      document.getElementById('slugOriginPrefix').textContent = origin + '/';
+
+      if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+        var isOutsideDialog = function (e, dlg) {
+          var r = dlg.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        document.querySelectorAll('dialog[closedby="any"]').forEach(function (dlg) {
+          var pressedOutside = false;
+          dlg.addEventListener('pointerdown', function (e) { pressedOutside = isOutsideDialog(e, dlg); });
+          dlg.addEventListener('pointerup', function (e) {
+            if (pressedOutside && isOutsideDialog(e, dlg)) dlg.close();
+          });
+        });
+      }
+
+      function showToast(msg, isError) {
+        var el = document.getElementById('toastEl');
+        el.textContent = msg;
+        el.className = isError ? 'toast error' : 'toast';
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          el.className = 'toast hidden';
+        }, 3400);
+      }
+
+      async function apiFetch(subPath, options) {
+        var opts = options || {};
+        var headers = Object.assign({ 'X-Requested-With': 'ShortLinkAdmin' }, opts.headers || {});
+        if (opts.body && typeof opts.body === 'object') {
+          headers['Content-Type'] = 'application/json';
+          opts.body = JSON.stringify(opts.body);
+        }
+        opts.headers = headers;
+        var res = await fetch(API_BASE + subPath, opts);
+        var data = {};
+        try {
+          data = await res.json();
+        } catch (e) {}
+        if (!res.ok) {
+          var err = new Error(data.error || ('请求失败 (' + res.status + ')'));
+          err.status = res.status;
+          err.data = data;
+          throw err;
+        }
+        return data;
+      }
+
+      function formatTime(iso) {
+        if (!iso) return '暂无记录';
+        var d = new Date(iso);
+        if (isNaN(d.getTime())) return iso;
+        var diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+        var rel = '';
+        if (diffSec < 60) rel = '刚刚';
+        else if (diffSec < 3600) rel = Math.floor(diffSec / 60) + ' 分钟前';
+        else if (diffSec < 86400) rel = Math.floor(diffSec / 3600) + ' 小时前';
+        else if (diffSec < 86400 * 30) rel = Math.floor(diffSec / 86400) + ' 天前';
+
+        var pad = function (n) { return String(n).padStart(2, '0'); };
+        var full = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+          ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+        return rel ? (rel + ' (' + full + ')') : full;
+      }
+
+      function getEffectiveOriginForLink(item) {
+        if (item && item.domain && item.domain !== '*') {
+          if (item.domain.toLowerCase() === window.location.hostname.toLowerCase()) return origin;
+          return 'https://' + item.domain;
+        }
+        if (selectedCopyDomain) {
+          if (selectedCopyDomain.toLowerCase() === window.location.hostname.toLowerCase()) return origin;
+          return 'https://' + selectedCopyDomain;
+        }
+        return origin;
+      }
+
+      function getFullShortUrl(slug, item) {
+        var base = getEffectiveOriginForLink(item);
+        if (slug === '@') return base + '/';
+        var encoded = slug.split('/').map(function (seg) { return encodeURIComponent(seg); }).join('/');
+        return base + '/' + encoded;
+      }
+
+      function updateSlugPrefixPreview() {
+        var chosen = document.getElementById('domainSelect').value;
+        var prefixEl = document.getElementById('slugOriginPrefix');
+        if (chosen && chosen !== '*') {
+          prefixEl.textContent = (chosen.toLowerCase() === window.location.hostname.toLowerCase() ? origin : ('https://' + chosen)) + '/';
+        } else {
+          prefixEl.textContent = getEffectiveOriginForLink(null) + '/';
+        }
+      }
+
+      function syncDomainControls() {
+        var activeDomains = allDomains.filter(function (d) { return d.enabled; });
+
+        var filterSel = document.getElementById('domainFilterSelect');
+        var prevFilter = filterSel.value || 'all';
+        filterSel.innerHTML = '';
+        var optAll = document.createElement('option');
+        optAll.value = 'all';
+        optAll.textContent = '全部生效域名';
+        filterSel.appendChild(optAll);
+        var optStar = document.createElement('option');
+        optStar.value = '*';
+        optStar.textContent = '通用规则 (*)';
+        filterSel.appendChild(optStar);
+        allDomains.forEach(function (d) {
+          var o = document.createElement('option');
+          o.value = d.domain;
+          o.textContent = d.domain + (d.enabled ? '' : ' (已停用)');
+          filterSel.appendChild(o);
+        });
+        filterSel.value = Array.from(filterSel.options).some(function (o) { return o.value === prevFilter; }) ? prevFilter : 'all';
+
+        var copySel = document.getElementById('copyDomainSelect');
+        if (activeDomains.length >= 2) {
+          copySel.classList.remove('hidden');
+          var prevCopy = selectedCopyDomain || window.location.hostname.toLowerCase();
+          copySel.innerHTML = '';
+          activeDomains.forEach(function (d) {
+            var o = document.createElement('option');
+            o.value = d.domain;
+            o.textContent = '复制域名: ' + d.domain;
+            copySel.appendChild(o);
+          });
+          selectedCopyDomain = activeDomains.some(function (d) { return d.domain === prevCopy; }) ? prevCopy : activeDomains[0].domain;
+          copySel.value = selectedCopyDomain;
+        } else {
+          copySel.classList.add('hidden');
+          selectedCopyDomain = activeDomains.length === 1 ? activeDomains[0].domain : '';
+        }
+
+        var domainSel = document.getElementById('domainSelect');
+        var prevModalDomain = domainSel.value || '*';
+        domainSel.innerHTML = '';
+        var mOptStar = document.createElement('option');
+        mOptStar.value = '*';
+        mOptStar.textContent = '全部已绑定域名通用 (*)';
+        domainSel.appendChild(mOptStar);
+        allDomains.forEach(function (d) {
+          var o = document.createElement('option');
+          o.value = d.domain;
+          o.textContent = '仅限 https://' + d.domain + (d.enabled ? '' : ' (已停用)');
+          domainSel.appendChild(o);
+        });
+        domainSel.value = Array.from(domainSel.options).some(function (o) { return o.value === prevModalDomain; }) ? prevModalDomain : '*';
+        updateSlugPrefixPreview();
+      }
+
+      function readableUrl(u) {
+        try {
+          return decodeURI(u);
+        } catch (e) {
+          return u;
+        }
+      }
+
+      function summarizeRouteHealth(item) {
+        var targets = item.targets || [];
+        var total = targets.length;
+        var checkedCount = 0;
+        var healthyCount = 0;
+        var deadCount = 0;
+        for (var i = 0; i < total; i++) {
+          if (targets[i].healthy === true) {
+            checkedCount++;
+            healthyCount++;
+          } else if (targets[i].healthy === false) {
+            checkedCount++;
+            deadCount++;
+          }
+        }
+        var allDead = checkedCount > 0 && deadCount === total;
+        var hasAbnormal = allDead || item.active_index > 0 || deadCount > 0;
+        return { total: total, checkedCount: checkedCount, healthyCount: healthyCount, deadCount: deadCount, allDead: allDead, hasAbnormal: hasAbnormal };
+      }
+
+      function buildTargetsTooltip(item) {
+        var targets = item.targets || [];
+        return targets.map(function (t, idx) {
+          var mark = t.url === item.url ? '[当前生效] ' : '';
+          var st = t.healthy === true ? '✓ 正常' : (t.healthy === false ? '✗ 失效' : '• 待检');
+          return '#' + (idx + 1) + ' ' + mark + st + ' (' + (t.last_status || '待检测') + ') - ' + readableUrl(t.url);
+        }).join(LF);
+      }
+
+      function renderTable() {
+        var keyword = document.getElementById('searchInput').value.trim().toLowerCase();
+        var filterMode = document.getElementById('healthFilterSelect').value;
+        var domainFilter = document.getElementById('domainFilterSelect').value;
+
+        var filtered = allLinks.filter(function (item) {
+          var itemDomain = item.domain || '*';
+          if (domainFilter !== 'all' && itemDomain !== domainFilter) return false;
+          var h = summarizeRouteHealth(item);
+          if (filterMode === 'abnormal' && !h.hasAbnormal) return false;
+          if (filterMode === 'multi' && h.total <= 1) return false;
+          if (!keyword) return true;
+          if (itemDomain.toLowerCase().indexOf(keyword) !== -1) return true;
+          if (item.slug.toLowerCase().indexOf(keyword) !== -1) return true;
+          if ((item.note || '').toLowerCase().indexOf(keyword) !== -1) return true;
+          for (var i = 0; i < (item.targets || []).length; i++) {
+            var u = item.targets[i].url;
+            if (u.toLowerCase().indexOf(keyword) !== -1 || readableUrl(u).toLowerCase().indexOf(keyword) !== -1) return true;
+          }
+          return false;
+        });
+
+        var tbody = document.getElementById('linksTableBody');
+        var emptyEl = document.getElementById('emptyState');
+        tbody.innerHTML = '';
+
+        if (filtered.length === 0) {
+          emptyEl.classList.remove('hidden');
+          emptyEl.textContent = allLinks.length === 0
+            ? '暂无跳转规则，点击右上角「+ 新建自定义跳转」添加第一条短链接吧！'
+            : '没有找到匹配筛选条件的跳转规则';
+          return;
+        }
+        emptyEl.classList.add('hidden');
+
+        filtered.forEach(function (item) {
+          var tr = document.createElement('tr');
+          if (!item.enabled) tr.className = 'row-disabled';
+
+          var tdSlug = document.createElement('td');
+          var slugWrap = document.createElement('div');
+          slugWrap.className = 'slug-cell';
+          if (item.domain && item.domain !== '*') {
+            var domTag = document.createElement('span');
+            domTag.className = 'tag tag-domain';
+            domTag.textContent = item.domain;
+            slugWrap.appendChild(domTag);
+          }
+          var a = document.createElement('a');
+          a.className = 'slug-link';
+          a.href = getFullShortUrl(item.slug, item);
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = item.slug === '@' ? '/ (域名首页)' : ('/' + item.slug);
+          slugWrap.appendChild(a);
+
+          if (item.locked) {
+            var lockTag = document.createElement('span');
+            lockTag.className = 'tag tag-locked';
+            lockTag.textContent = '已锁防改';
+            slugWrap.appendChild(lockTag);
+          }
+
+          var copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'btn btn-outline btn-sm';
+          copyBtn.style.padding = '2px 7px';
+          copyBtn.style.fontSize = '12px';
+          copyBtn.textContent = '复制';
+          copyBtn.onclick = function () {
+            var fullUrl = getFullShortUrl(item.slug, item);
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(fullUrl).then(function () {
+                showToast('已复制: ' + fullUrl);
+              }).catch(function () {
+                window.prompt('请手动复制短链接:', fullUrl);
+              });
+            } else {
+              window.prompt('请手动复制短链接:', fullUrl);
+            }
+          };
+          slugWrap.appendChild(copyBtn);
+          tdSlug.appendChild(slugWrap);
+
+          var tdUrl = document.createElement('td');
+          var urlTop = document.createElement('div');
+          urlTop.className = 'url-row-top';
+          var urlDiv = document.createElement('div');
+          urlDiv.className = 'url-text';
+          urlDiv.title = buildTargetsTooltip(item);
+          urlDiv.textContent = readableUrl(item.url);
+          urlTop.appendChild(urlDiv);
+
+          var h = summarizeRouteHealth(item);
+          var badge = document.createElement('span');
+          badge.title = buildTargetsTooltip(item);
+          if (h.allDead) {
+            badge.className = 'tag tag-dead';
+            var activeTarget = (item.targets && item.targets[item.active_index]) || {};
+            badge.textContent = h.total > 1 ? ('全部失效 (0/' + h.total + ')') : ('已失效 · ' + (activeTarget.last_status || '不可达'));
+            urlTop.appendChild(badge);
+          } else if (h.total > 1) {
+            if (item.active_index > 0) {
+              badge.className = 'tag tag-failover';
+              badge.textContent = '已切备用 #' + (item.active_index + 1) + ' (' + (h.total - h.deadCount) + '/' + h.total + ' 可用)';
+            } else if (h.deadCount > 0) {
+              badge.className = 'tag tag-failover';
+              badge.textContent = '主用正常 (' + (h.total - h.deadCount) + '/' + h.total + ' 可用)';
+            } else if (h.checkedCount > 0) {
+              badge.className = 'tag tag-safe';
+              badge.textContent = '主备 ' + h.total + '/' + h.total + ' 正常';
+            } else {
+              badge.className = 'tag tag-302';
+              badge.textContent = '共 ' + h.total + ' 个候选';
+            }
+            urlTop.appendChild(badge);
+          } else if (h.checkedCount > 0 && h.healthyCount === 1) {
+            badge.className = 'tag tag-safe';
+            badge.textContent = '正常';
+            urlTop.appendChild(badge);
+          }
+
+          if (item.twitter_bot_url) {
+            var xBadge = document.createElement('span');
+            xBadge.className = 'tag tag-xcard';
+            xBadge.textContent = 'X卡片分流';
+            xBadge.title = 'X / Twitter 爬虫 (Twitterbot) 单独 302 跳转至: ' + readableUrl(item.twitter_bot_url);
+            urlTop.appendChild(xBadge);
+          }
+
+          tdUrl.appendChild(urlTop);
+          if (item.note) {
+            var noteDiv = document.createElement('div');
+            noteDiv.className = 'note-text';
+            noteDiv.textContent = item.note;
+            tdUrl.appendChild(noteDiv);
+          }
+
+          var tdCode = document.createElement('td');
+          var codeSpan = document.createElement('span');
+          codeSpan.className = 'tag ' + (item.status_code === 301 ? 'tag-301' : 'tag-302');
+          codeSpan.textContent = item.status_code === 301 ? '301 永久' : '302 临时';
+          tdCode.appendChild(codeSpan);
+
+          var tdStats = document.createElement('td');
+          var clicksDiv = document.createElement('div');
+          clicksDiv.className = 'clicks-num';
+          clicksDiv.textContent = (Number(item.clicks) || 0).toLocaleString() + ' 次点击';
+          var timeDiv = document.createElement('div');
+          timeDiv.className = 'time-sub';
+          timeDiv.textContent = '最近: ' + formatTime(item.last_accessed_at);
+          tdStats.appendChild(clicksDiv);
+          tdStats.appendChild(timeDiv);
+
+          var tdToggle = document.createElement('td');
+          var labelSwitch = document.createElement('label');
+          labelSwitch.className = 'switch';
+          var chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.checked = Boolean(item.enabled);
+          chk.disabled = Boolean(item.locked);
+          chk.onchange = async function () {
+            try {
+              await apiFetch('/links/toggle', { method: 'PATCH', body: { domain: item.domain || '*', slug: item.slug, enabled: chk.checked } });
+              showToast(chk.checked ? '已启用跳转' : '已暂停该跳转');
+              await loadLinks();
+            } catch (err) {
+              chk.checked = !chk.checked;
+              showToast(err.message, true);
+            }
+          };
+          var slider = document.createElement('span');
+          slider.className = 'slider';
+          labelSwitch.appendChild(chk);
+          labelSwitch.appendChild(slider);
+          tdToggle.appendChild(labelSwitch);
+
+          var tdOps = document.createElement('td');
+          tdOps.style.textAlign = 'right';
+          tdOps.style.whiteSpace = 'nowrap';
+
+          var probeOneBtn = document.createElement('button');
+          probeOneBtn.type = 'button';
+          probeOneBtn.className = 'btn btn-outline btn-sm';
+          probeOneBtn.style.marginRight = '6px';
+          probeOneBtn.textContent = '测活';
+          probeOneBtn.onclick = async function () {
+            probeOneBtn.disabled = true;
+            probeOneBtn.textContent = '...';
+            try {
+              var res = await apiFetch('/health-check', { method: 'POST', body: { domain: item.domain || '*', slug: item.slug } });
+              showToast(
+                res.switchedRoutes > 0
+                  ? '检测到失效，已自动切换至正常备用网址！'
+                  : (res.unhealthyRoutes > 0 ? '警告：该路径下的目标网址已失效！' : '检测正常'),
+                res.unhealthyRoutes > 0
+              );
+              await loadLinks();
+            } catch (err) {
+              showToast(err.message, true);
+            } finally {
+              probeOneBtn.disabled = false;
+              probeOneBtn.textContent = '测活';
+            }
+          };
+
+          var lockBtn = document.createElement('button');
+          lockBtn.type = 'button';
+          lockBtn.className = 'btn btn-outline btn-sm';
+          lockBtn.style.marginRight = '6px';
+          lockBtn.textContent = item.locked ? '解锁' : '锁定';
+          lockBtn.onclick = async function () {
+            try {
+              await apiFetch('/links/lock', { method: 'PATCH', body: { domain: item.domain || '*', slug: item.slug, locked: !item.locked } });
+              showToast(item.locked ? '已解除锁定，现在可以编辑' : '已开启防篡改锁定');
+              await loadLinks();
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          };
+
+          var editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.className = 'btn btn-outline btn-sm';
+          editBtn.style.marginRight = '6px';
+          editBtn.textContent = '编辑';
+          editBtn.disabled = Boolean(item.locked);
+          editBtn.onclick = function () { openModal(item); };
+
+          var delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn btn-danger-ghost btn-sm';
+          delBtn.textContent = '删除';
+          delBtn.disabled = Boolean(item.locked);
+          delBtn.onclick = async function () {
+            var pathText = item.slug === '@' ? '域名首页 (/)' : ('/' + item.slug);
+            var label = item.domain && item.domain !== '*' ? (item.domain + pathText) : pathText;
+            if (!window.confirm('确定要删除跳转规则 "' + label + '" 吗？')) return;
+            try {
+              await apiFetch('/links', { method: 'DELETE', body: { domain: item.domain || '*', slug: item.slug } });
+              showToast('已删除规则 ' + label);
+              await loadLinks();
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          };
+
+          tdOps.appendChild(probeOneBtn);
+          tdOps.appendChild(lockBtn);
+          tdOps.appendChild(editBtn);
+          tdOps.appendChild(delBtn);
+
+          tr.appendChild(tdSlug);
+          tr.appendChild(tdUrl);
+          tr.appendChild(tdCode);
+          tr.appendChild(tdStats);
+          tr.appendChild(tdToggle);
+          tr.appendChild(tdOps);
+          tbody.appendChild(tr);
+        });
+      }
+
+      async function loadLinks() {
+        try {
+          var data = await apiFetch('/links');
+          allLinks = data.links || [];
+          allDomains = data.domains || [];
+          cfAutoBindEnabled = Boolean(data.cfAutoBindEnabled);
+          syncDomainControls();
+          document.getElementById('statTotalLinks').textContent = data.stats.totalLinks.toLocaleString();
+          var domainSuffix = data.stats.totalDomains > 0 ? (' · ' + data.stats.activeDomains + ' 个自定义域名') : '';
+          document.getElementById('statActiveLinks').textContent =
+            '启用中 ' + data.stats.activeLinks + ' 条 · 已加锁 ' + (data.stats.lockedLinks || 0) + ' 条' + domainSuffix;
+          document.getElementById('statTotalClicks').textContent = data.stats.totalClicks.toLocaleString();
+
+          if (data.patrol) {
+            currentPatrolInterval = data.patrol.intervalSec;
+            var hEl = document.getElementById('statHealthStatus');
+            var hExtra = document.getElementById('statHealthExtra');
+            var deadCnt = data.stats.deadRouteCount || 0;
+            var swCnt = data.stats.failoverActiveCount || 0;
+            if (deadCnt > 0) {
+              hEl.textContent = deadCnt + ' 条路由无可用链接';
+              hEl.style.color = '#dc2626';
+            } else if (swCnt > 0) {
+              hEl.textContent = '已自动切换 ' + swCnt + ' 条备用';
+              hEl.style.color = '#d97706';
+            } else {
+              hEl.textContent = data.patrol.lastPatrolAt ? '全部路由正常' : '边缘守护中';
+              hEl.style.color = '#16a34a';
+            }
+            var intervalLabel = currentPatrolInterval > 0
+              ? ('每 ' + Math.max(1, Math.round(currentPatrolInterval / 60)) + ' 分钟 Cron 巡检')
+              : '自动巡检已关闭';
+            hExtra.textContent = intervalLabel + (data.patrol.lastPatrolAt ? (' · 上次: ' + formatTime(data.patrol.lastPatrolAt)) : '');
+          }
+
+          if (data.security) {
+            var secEl = document.getElementById('statSecStatus');
+            var secExtra = document.getElementById('statSecExtra');
+            secEl.textContent = data.security.totpEnabled ? '2FA 双重保护已开启' : '基础密码保护 (点此设2FA)';
+            secEl.style.color = data.security.totpEnabled ? '#16a34a' : '#2563eb';
+            var failCnt = data.security.recentFailedLogins24h || 0;
+            secExtra.textContent =
+              '0 源站 IP · 在线 ' + data.security.activeSessions + ' 台 · 24h 拦截 ' + failCnt + ' 次';
+            secExtra.style.color = failCnt > 0 ? '#dc2626' : '#64748b';
+          }
+          renderTable();
+        } catch (err) {
+          if (err.status === 401) showView('login');
+          else showToast(err.message, true);
+        }
+      }
+
+      function showView(name) {
+        document.getElementById('lockedView').classList.toggle('hidden', name !== 'locked');
+        document.getElementById('loginView').classList.toggle('hidden', name !== 'login');
+        document.getElementById('dashboardView').classList.toggle('hidden', name !== 'dashboard');
+        document.getElementById('navActions').classList.toggle('hidden', name !== 'dashboard');
+        document.getElementById('loginTotpGroup').classList.toggle('hidden', !sessionRequiresTotp);
+      }
+
+      function updateCandidateCountHint() {
+        var raw = document.getElementById('urlInput').value;
+        var lines = raw.split(LF).map(function (s) { return s.trim(); }).filter(Boolean);
+        var n = lines.length;
+        document.getElementById('candidateCountHint').textContent =
+          n > 1 ? ('已配置 ' + n + ' 个主备网址 (自动故障切换)') : '共 1 个网址';
+      }
+
+      function openModal(editItem) {
+        var modal = document.getElementById('linkModal');
+        var isEdit = Boolean(editItem);
+        document.getElementById('modalTitle').textContent = isEdit ? '编辑跳转规则与备用池' : '新建自定义跳转';
+        document.getElementById('editOldSlug').value = isEdit ? editItem.slug : '';
+        document.getElementById('editOldDomain').value = isEdit ? (editItem.domain || '*') : '';
+        document.getElementById('slugInput').value = isEdit ? editItem.slug : '';
+
+        syncDomainControls();
+        document.getElementById('domainSelect').value = isEdit ? (editItem.domain || '*') : '*';
+        updateSlugPrefixPreview();
+
+        var healthBox = document.getElementById('editTargetsHealthBox');
+        healthBox.innerHTML = '';
+
+        if (isEdit) {
+          var targets = editItem.targets || [{ url: editItem.url }];
+          document.getElementById('urlInput').value = targets.map(function (t) { return readableUrl(t.url); }).join(LF);
+          if (targets.some(function (t) { return t.healthy !== null; })) {
+            healthBox.classList.remove('hidden');
+            targets.forEach(function (t, idx) {
+              var row = document.createElement('div');
+              row.className = 'target-health-item';
+              var left = document.createElement('span');
+              left.style.overflow = 'hidden';
+              left.style.textOverflow = 'ellipsis';
+              left.style.whiteSpace = 'nowrap';
+              left.textContent = '#' + (idx + 1) + ' ' + readableUrl(t.url);
+              var right = document.createElement('span');
+              right.style.whiteSpace = 'nowrap';
+              right.style.fontWeight = '600';
+              if (t.healthy === true) {
+                right.style.color = '#16a34a';
+                right.textContent = (t.url === editItem.url ? '[当前使用] ' : '') + '✓ ' + (t.last_status || '正常');
+              } else if (t.healthy === false) {
+                right.style.color = '#dc2626';
+                right.textContent = '✗ ' + (t.last_status || '已失效');
+              } else {
+                right.style.color = '#64748b';
+                right.textContent = '待检测';
+              }
+              row.appendChild(left);
+              row.appendChild(right);
+              healthBox.appendChild(row);
+            });
+          } else {
+            healthBox.classList.add('hidden');
+          }
+        } else {
+          document.getElementById('urlInput').value = '';
+          healthBox.classList.add('hidden');
+        }
+
+        updateCandidateCountHint();
+        document.getElementById('statusCodeSelect').value = isEdit ? String(editItem.status_code) : '302';
+        document.getElementById('noteInput').value = isEdit ? (editItem.note || '') : '';
+        document.getElementById('twitterBotUrlInput').value = isEdit && editItem.twitter_bot_url ? readableUrl(editItem.twitter_bot_url) : '';
+        document.getElementById('smartRouteCheckbox').checked = isEdit ? (editItem.smart_route !== 0) : true;
+        document.getElementById('wechatTipCheckbox').checked = isEdit ? Boolean(editItem.wechat_tip) : false;
+        document.getElementById('lockLinkCheckbox').checked = isEdit ? Boolean(editItem.locked) : false;
+        document.getElementById('resetClicksCheckbox').checked = false;
+        document.getElementById('editExtraOptions').classList.toggle('hidden', !isEdit);
+        modal.classList.remove('hidden');
+        setTimeout(function () {
+          document.getElementById(isEdit ? 'urlInput' : 'slugInput').focus();
+        }, 30);
+      }
+
+      function closeModal() {
+        document.getElementById('linkModal').classList.add('hidden');
+        document.getElementById('securityModal').classList.add('hidden');
+        var dlg = document.getElementById('domainsModal');
+        if (dlg && dlg.open) dlg.close();
+      }
+
+      function renderDomainsList() {
+        var wrap = document.getElementById('domainsListWrap');
+        wrap.innerHTML = '';
+        if (!allDomains || allDomains.length === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'domain-item';
+          empty.style.color = '#64748b';
+          empty.textContent = '暂未添加自定义域名，请在上方输入框添加。';
+          wrap.appendChild(empty);
+          return;
+        }
+
+        allDomains.forEach(function (d) {
+          var row = document.createElement('div');
+          row.className = 'domain-item';
+          if (!d.enabled) row.style.opacity = '0.6';
+
+          var main = document.createElement('div');
+          main.className = 'domain-item-main';
+
+          var hostLine = document.createElement('div');
+          hostLine.className = 'domain-item-host';
+          var hostLink = document.createElement('a');
+          hostLink.href = 'https://' + d.domain + '/';
+          hostLink.target = '_blank';
+          hostLink.rel = 'noopener noreferrer';
+          hostLink.style.color = '#0f172a';
+          hostLink.style.textDecoration = 'none';
+          hostLink.textContent = 'https://' + d.domain;
+          hostLine.appendChild(hostLink);
+
+          if (d.is_primary) {
+            var pTag = document.createElement('span');
+            pTag.className = 'tag tag-302';
+            pTag.textContent = '主域名';
+            hostLine.appendChild(pTag);
+          }
+
+          var stTag = document.createElement('span');
+          if (!d.enabled) {
+            stTag.className = 'tag tag-dead';
+            stTag.textContent = '已停用';
+          } else if (d.https_status === 'active') {
+            stTag.className = 'tag tag-safe';
+            stTag.textContent = 'CF HTTPS 有效';
+          } else if (d.https_status === 'error') {
+            stTag.className = 'tag tag-dead';
+            stTag.textContent = '未连通 / 待绑定';
+          } else {
+            stTag.className = 'tag tag-failover';
+            stTag.textContent = '待检测';
+          }
+          hostLine.appendChild(stTag);
+          main.appendChild(hostLine);
+
+          var meta = document.createElement('div');
+          meta.className = 'domain-item-meta';
+          var parts = [];
+          if (d.note) parts.push(d.note);
+          parts.push('专属路由 ' + (d.route_count || 0) + ' 条');
+          if (d.https_checked_at) parts.push('上次检测: ' + formatTime(d.https_checked_at));
+          meta.textContent = parts.join(' · ');
+          main.appendChild(meta);
+
+          var ops = document.createElement('div');
+          ops.className = 'domain-item-ops';
+
+          var verifyBtn = document.createElement('button');
+          verifyBtn.type = 'button';
+          verifyBtn.className = 'btn btn-outline btn-sm';
+          verifyBtn.textContent = '检测 HTTPS';
+          verifyBtn.disabled = !d.enabled;
+          verifyBtn.onclick = async function () {
+            verifyBtn.disabled = true;
+            verifyBtn.textContent = '检测中...';
+            try {
+              var res = await apiFetch('/domains/verify', { method: 'POST', body: { domain: d.domain } });
+              showToast(res.message, !res.ok);
+              await loadDomainsOnly();
+              await loadLinks();
+            } catch (err) {
+              showToast(err.message, true);
+            } finally {
+              verifyBtn.disabled = !d.enabled;
+              verifyBtn.textContent = '检测 HTTPS';
+            }
+          };
+          ops.appendChild(verifyBtn);
+
+          if (!d.is_primary) {
+            var toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'btn btn-outline btn-sm';
+            toggleBtn.textContent = d.enabled ? '停用' : '启用';
+            toggleBtn.onclick = async function () {
+              try {
+                await apiFetch('/domains/toggle', { method: 'PATCH', body: { domain: d.domain, enabled: !d.enabled } });
+                showToast(d.enabled ? ('已停用域名 ' + d.domain) : ('已启用域名 ' + d.domain));
+                await loadDomainsOnly();
+                await loadLinks();
+              } catch (err) {
+                showToast(err.message, true);
+              }
+            };
+            ops.appendChild(toggleBtn);
+
+            var delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn btn-danger-ghost btn-sm';
+            delBtn.textContent = '删除';
+            delBtn.onclick = async function () {
+              if (!window.confirm('确定要删除自定义域名 "' + d.domain + '" 吗？')) return;
+              try {
+                await apiFetch('/domains', { method: 'DELETE', body: { domain: d.domain } });
+                showToast('已删除域名 ' + d.domain);
+                await loadDomainsOnly();
+                await loadLinks();
+              } catch (err) {
+                showToast(err.message, true);
+              }
+            };
+            ops.appendChild(delBtn);
+          }
+
+          row.appendChild(main);
+          row.appendChild(ops);
+          wrap.appendChild(row);
+        });
+      }
+
+      async function loadDomainsOnly() {
+        var data = await apiFetch('/domains');
+        allDomains = data.domains || [];
+        cfAutoBindEnabled = Boolean(data.cfAutoBindEnabled);
+        var guide = document.getElementById('cfDomainGuideText');
+        if (cfAutoBindEnabled) {
+          guide.textContent = '已启用 Cloudflare API 自动绑域：直接在下方添加你同账号下的域名，系统将自动在 Cloudflare 边缘创建 Custom Domain 并签发免费 HTTPS 证书（0 源站 IP）。';
+        }
+        renderDomainsList();
+      }
+
+      async function openDomainsModal() {
+        var dlg = document.getElementById('domainsModal');
+        document.getElementById('linkModal').classList.add('hidden');
+        document.getElementById('securityModal').classList.add('hidden');
+        if (!dlg.open) dlg.showModal();
+        try {
+          await loadDomainsOnly();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      }
+
+      function actionLabel(act) {
+        var map = {
+          AUTO_FAILOVER: '⚡ 失效自动切换备用链接',
+          PATROL_CONFIG: '修改自动巡检频率',
+          DOMAIN_ADD: '添加自定义 HTTPS 域名',
+          DOMAIN_TOGGLE: '启停自定义域名',
+          DOMAIN_DELETE: '删除自定义域名',
+          LOGIN_SUCCESS: '登录成功',
+          LOGIN_FAILED: '登录失败拦截',
+          LOGOUT: '退出登录',
+          LOGOUT_ALL: '踢出全部设备',
+          TOTP_ENABLE: '开启 2FA 双重验证',
+          TOTP_DISABLE: '关闭 2FA 验证',
+          LINK_CREATE: '新建跳转链接',
+          LINK_UPDATE: '修改跳转链接',
+          LINK_TOGGLE: '切换链接启停',
+          LINK_LOCK: '变更防篡改锁',
+          LINK_DELETE: '删除跳转链接',
+          LINK_IMPORT: '批量导入链接'
+        };
+        return map[act] || act;
+      }
+
+      async function openSecurityModal() {
+        document.getElementById('enable2faForm').classList.add('hidden');
+        document.getElementById('disable2faForm').classList.add('hidden');
+        document.getElementById('securityModal').classList.remove('hidden');
+
+        var sel = document.getElementById('patrolIntervalSelect');
+        if ([0, 180, 300, 600, 1800].indexOf(currentPatrolInterval) !== -1) {
+          sel.value = String(currentPatrolInterval);
+        }
+
+        try {
+          var data = await apiFetch('/security/logs');
+          var badge = document.getElementById('totpBadge');
+          badge.textContent = data.totpEnabled ? '已启用' : '未启用';
+          badge.className = 'tag ' + (data.totpEnabled ? 'tag-safe' : 'tag-301');
+
+          document.getElementById('startSetup2faBtn').classList.toggle('hidden', Boolean(data.totpEnabled));
+          document.getElementById('showDisable2faBtn').classList.toggle('hidden', !data.totpEnabled || data.totpSource === 'env');
+
+          var wrap = document.getElementById('auditListWrap');
+          wrap.innerHTML = '';
+          var logs = data.logs || [];
+          if (logs.length === 0) {
+            var empty = document.createElement('div');
+            empty.className = 'audit-item';
+            empty.textContent = '暂无操作记录';
+            wrap.appendChild(empty);
+            return;
+          }
+          logs.forEach(function (row) {
+            var item = document.createElement('div');
+            item.className = 'audit-item';
+            var top = document.createElement('div');
+            top.className = 'audit-top';
+            var left = document.createElement('span');
+            left.textContent = actionLabel(row.action) + (row.target ? (' · ' + row.target) : '');
+            if (row.action === 'LOGIN_FAILED' || row.action === 'LINK_DELETE') left.style.color = '#dc2626';
+            else if (row.action === 'AUTO_FAILOVER') left.style.color = '#d97706';
+            var right = document.createElement('span');
+            right.style.fontWeight = '400';
+            right.style.color = '#64748b';
+            right.textContent = formatTime(row.created_at);
+            top.appendChild(left);
+            top.appendChild(right);
+
+            var detail = document.createElement('div');
+            detail.className = 'audit-detail';
+            detail.textContent = row.detail || '';
+
+            var meta = document.createElement('div');
+            meta.className = 'audit-meta';
+            meta.textContent = '来源: ' + (row.ip === 'system' ? 'Cloudflare Cron 巡检' : (row.ip || '未知'));
+
+            item.appendChild(top);
+            if (row.detail) item.appendChild(detail);
+            item.appendChild(meta);
+            wrap.appendChild(item);
+          });
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      }
+
+      document.getElementById('urlInput').oninput = updateCandidateCountHint;
+
+      document.getElementById('checkAllHealthBtn').onclick = async function () {
+        var btn = document.getElementById('checkAllHealthBtn');
+        btn.disabled = true;
+        btn.textContent = '正在巡检...';
+        try {
+          var res = await apiFetch('/health-check', { method: 'POST', body: {} });
+          showToast(
+            '巡检完成：共检测 ' + res.checkedRoutes + ' 条路由，自动切换备用 ' +
+            res.switchedRoutes + ' 条' + (res.unhealthyRoutes > 0 ? ('，完全失效 ' + res.unhealthyRoutes + ' 条') : ''),
+            res.unhealthyRoutes > 0
+          );
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '立即检测存活';
+        }
+      };
+
+      document.getElementById('savePatrolConfigBtn').onclick = async function () {
+        var sec = Number(document.getElementById('patrolIntervalSelect').value);
+        try {
+          await apiFetch('/health-check/config', { method: 'PUT', body: { interval_sec: sec } });
+          currentPatrolInterval = sec;
+          showToast(sec === 0 ? '已关闭后台自动巡检' : '自动巡检频率已更新');
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+
+      document.getElementById('loginForm').onsubmit = async function (e) {
+        e.preventDefault();
+        var btn = document.getElementById('loginSubmitBtn');
+        var pw = document.getElementById('passwordInput').value;
+        var totp = document.getElementById('loginTotpInput').value.trim();
+        btn.disabled = true;
+        try {
+          await apiFetch('/login', { method: 'POST', body: { password: pw, totp_code: totp } });
+          document.getElementById('passwordInput').value = '';
+          document.getElementById('loginTotpInput').value = '';
+          showView('dashboard');
+          await loadLinks();
+        } catch (err) {
+          if (err.data && err.data.requireTotp) {
+            sessionRequiresTotp = true;
+            document.getElementById('loginTotpGroup').classList.remove('hidden');
+            document.getElementById('loginTotpInput').focus();
+          }
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
+      document.getElementById('logoutBtn').onclick = async function () {
+        await apiFetch('/logout', { method: 'POST' });
+        var sess = await apiFetch('/session');
+        sessionRequiresTotp = Boolean(sess.totpRequired);
+        showView('login');
+      };
+
+      document.getElementById('logoutAllDevicesBtn').onclick = async function () {
+        if (!window.confirm('确定要强制踢出所有已登录设备（包括当前浏览器）吗？')) return;
+        await apiFetch('/logout-all', { method: 'POST' });
+        closeModal();
+        var sess = await apiFetch('/session');
+        sessionRequiresTotp = Boolean(sess.totpRequired);
+        showView('login');
+        showToast('已注销全部登录设备');
+      };
+
+      document.getElementById('domainsBtn').onclick = openDomainsModal;
+      document.getElementById('manageDomainsShortcutBtn').onclick = openDomainsModal;
+      document.getElementById('closeDomainsModalBtn').onclick = function () {
+        var dlg = document.getElementById('domainsModal');
+        if (dlg && dlg.open) dlg.close();
+      };
+      document.getElementById('addDomainForm').onsubmit = async function (e) {
+        e.preventDefault();
+        var domainVal = document.getElementById('newDomainInput').value.trim();
+        var noteVal = document.getElementById('newDomainNoteInput').value.trim();
+        var btn = document.getElementById('addDomainSubmitBtn');
+        btn.disabled = true;
+        try {
+          var res = await apiFetch('/domains', { method: 'POST', body: { domain: domainVal, note: noteVal } });
+          document.getElementById('newDomainInput').value = '';
+          document.getElementById('newDomainNoteInput').value = '';
+          showToast(res.message || '域名添加成功！');
+          await loadDomainsOnly();
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+
+      document.getElementById('securityBtn').onclick = openSecurityModal;
+      document.getElementById('securityStatCard').onclick = openSecurityModal;
+      document.getElementById('closeSecurityModalBtn').onclick = closeModal;
+
+      document.getElementById('startSetup2faBtn').onclick = async function () {
+        try {
+          var res = await apiFetch('/security/totp/setup', { method: 'POST' });
+          var grouped = res.secret.match(/.{1,4}/g).join(' ');
+          document.getElementById('totpSecretDisplay').textContent = grouped;
+          document.getElementById('totpSecretDisplay').dataset.raw = res.secret;
+          document.getElementById('enable2faForm').classList.remove('hidden');
+          document.getElementById('enable2faPw').focus();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+
+      document.getElementById('copyTotpSecretBtn').onclick = function () {
+        var raw = document.getElementById('totpSecretDisplay').dataset.raw || '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(raw).then(function () { showToast('已复制 2FA 密钥'); });
+        } else {
+          window.prompt('请复制密钥:', raw);
+        }
+      };
+
+      document.getElementById('enable2faForm').onsubmit = async function (e) {
+        e.preventDefault();
+        try {
+          await apiFetch('/security/totp/enable', {
+            method: 'POST',
+            body: {
+              password: document.getElementById('enable2faPw').value,
+              totp_code: document.getElementById('enable2faCode').value.trim()
+            }
+          });
+          document.getElementById('enable2faPw').value = '';
+          document.getElementById('enable2faCode').value = '';
+          sessionRequiresTotp = true;
+          showToast('两步验证 (2FA) 已成功开启！');
+          await openSecurityModal();
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+
+      document.getElementById('showDisable2faBtn').onclick = function () {
+        document.getElementById('disable2faForm').classList.toggle('hidden');
+      };
+
+      document.getElementById('disable2faForm').onsubmit = async function (e) {
+        e.preventDefault();
+        try {
+          await apiFetch('/security/totp/disable', {
+            method: 'POST',
+            body: {
+              password: document.getElementById('disable2faPw').value,
+              totp_code: document.getElementById('disable2faCode').value.trim()
+            }
+          });
+          document.getElementById('disable2faPw').value = '';
+          document.getElementById('disable2faCode').value = '';
+          sessionRequiresTotp = false;
+          showToast('已关闭两步验证');
+          await openSecurityModal();
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+
+      document.getElementById('createBtn').onclick = function () { openModal(null); };
+      document.getElementById('closeModalBtn').onclick = closeModal;
+      document.getElementById('cancelModalBtn').onclick = closeModal;
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') closeModal();
+      });
+      document.getElementById('refreshBtn').onclick = function () { loadLinks(); };
+      document.getElementById('searchInput').oninput = renderTable;
+      document.getElementById('domainFilterSelect').onchange = renderTable;
+      document.getElementById('healthFilterSelect').onchange = renderTable;
+      document.getElementById('copyDomainSelect').onchange = function () {
+        selectedCopyDomain = document.getElementById('copyDomainSelect').value;
+        updateSlugPrefixPreview();
+        renderTable();
+      };
+      document.getElementById('domainSelect').onchange = updateSlugPrefixPreview;
+
+      document.getElementById('randomSlugBtn').onclick = function () {
+        var chars = 'abcdefghijkmnpqrstuvwxyz23456789';
+        var code = '';
+        for (var i = 0; i < 5; i++) {
+          code += chars.charAt(Math.floor(Math.random() * chars.length));
+        }
+        document.getElementById('slugInput').value = code;
+      };
+
+      document.getElementById('linkForm').onsubmit = async function (e) {
+        e.preventDefault();
+        var oldSlug = document.getElementById('editOldSlug').value;
+        var oldDomain = document.getElementById('editOldDomain').value;
+        var domain = document.getElementById('domainSelect').value || '*';
+        var slug = document.getElementById('slugInput').value.trim();
+        var lines = document.getElementById('urlInput').value.split(LF).map(function (s) { return s.trim(); }).filter(Boolean);
+
+        var payload = {
+          domain: domain,
+          slug: slug,
+          urls: lines,
+          status_code: Number(document.getElementById('statusCodeSelect').value),
+          note: document.getElementById('noteInput').value.trim(),
+          twitter_bot_url: document.getElementById('twitterBotUrlInput').value.trim(),
+          smart_route: document.getElementById('smartRouteCheckbox').checked,
+          wechat_tip: document.getElementById('wechatTipCheckbox').checked,
+          locked: document.getElementById('lockLinkCheckbox').checked
+        };
+        var saveBtn = document.getElementById('saveLinkBtn');
+        saveBtn.disabled = true;
+        try {
+          if (oldSlug) {
+            payload.old_slug = oldSlug;
+            payload.old_domain = oldDomain || '*';
+            payload.reset_clicks = document.getElementById('resetClicksCheckbox').checked;
+            await apiFetch('/links', { method: 'PUT', body: payload });
+            showToast('跳转规则已更新');
+          } else {
+            await apiFetch('/links', { method: 'POST', body: payload });
+            showToast('新建跳转成功');
+          }
+          closeModal();
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      };
+
+      document.getElementById('exportBtn').onclick = function () {
+        var blob = new Blob([JSON.stringify({ exported_at: new Date().toISOString(), links: allLinks }, null, 2)], {
+          type: 'application/json'
+        });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = 'shortlinks-cf-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      document.getElementById('importBtn').onclick = function () {
+        document.getElementById('importFileInput').click();
+      };
+
+      document.getElementById('importFileInput').onchange = async function (e) {
+        var file = e.target.files && e.target.files[0];
+        if (!file) return;
+        try {
+          var text = await file.text();
+          var parsed = JSON.parse(text);
+          var list = Array.isArray(parsed) ? parsed : (parsed.links || []);
+          var res = await apiFetch('/import', { method: 'POST', body: { links: list } });
+          showToast('导入完成：成功 ' + res.imported + ' 条' + (res.skipped ? ('，跳过(含已锁定) ' + res.skipped + ' 条') : ''));
+          await loadLinks();
+        } catch (err) {
+          showToast('导入失败: ' + err.message, true);
+        } finally {
+          e.target.value = '';
+        }
+      };
+
+      (async function init() {
+        try {
+          var session = await apiFetch('/session');
+          sessionRequiresTotp = Boolean(session.totpRequired);
+          if (!session.configured) {
+            showView('locked');
+            return;
+          }
+          if (session.authenticated) {
+            showView('dashboard');
+            await loadLinks();
+          } else {
+            showView('login');
+          }
+        } catch (err) {
+          showToast('初始化加载失败: ' + err.message, true);
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+    },
+  });
+}

@@ -78,7 +78,13 @@ docker compose up -d
 
 ---
 
-## 四、已部署老版本如何无缝升级
+## 五、Cloudflare Workers + D1 无服务器部署（0 服务器、0 源站 IP）
+
+如果希望彻底免服务器运维、隐藏源站 IP 并享受 Cloudflare 全球边缘节点直跳，仓库已内置完整无服务器版，详见 [cloudflare/README.md](cloudflare/README.md)。
+
+---
+
+## 六、已部署老版本如何无缝升级
 
 ```bash
 # Docker Compose 部署用户：

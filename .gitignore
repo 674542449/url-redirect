@@ -5,3 +5,6 @@ data/
 *.db
 *.db-wal
 *.db-shm
+cloudflare/wrangler.local.toml
+cloudflare/.dev.vars
+cloudflare/.wrangler/

@@ -6,6 +6,8 @@
   "description": "轻量零依赖自定义域名短链接路由跳转与统计系统 (Docker + Node.js + SQLite)",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/app.test.mjs"
+    "test": "node --test test/app.test.mjs cloudflare/test/worker.test.mjs",
+    "test:docker": "node --test test/app.test.mjs",
+    "test:cf": "node --test cloudflare/test/worker.test.mjs"
   }
 }
