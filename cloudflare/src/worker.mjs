@@ -1567,9 +1567,9 @@ export function createWorkerHandler(testOptions = {}) {
           {
             domain: created,
             message: bindResult.bound
-              ? `已自动将 ${check.domain} 绑定到 Cloudflare 边缘并开启 HTTPS！`
+              ? `域名 ${check.domain} 已完成绑定并启用 HTTPS`
               : bindResult.warning ||
-                `已添加 ${check.domain}，请在 Cloudflare 控制台将它绑定到本 Worker 的 Custom Domains 即可自动生效 HTTPS`,
+                `域名 ${check.domain} 已添加，请在 Cloudflare 控制台将该域名绑定至当前服务的 Custom Domains 以启用 HTTPS`,
           },
           201
         );
@@ -1662,7 +1662,7 @@ export function createWorkerHandler(testOptions = {}) {
             ok: true,
             https_status: 'active',
             https_checked_at: checkedAt,
-            message: `https://${check.domain} Edge HTTPS 证书有效且当前已正常连通！`,
+            message: `https://${check.domain} HTTPS 证书有效且连通正常`,
           });
         }
 
@@ -1676,7 +1676,7 @@ export function createWorkerHandler(testOptions = {}) {
             ok: true,
             https_status: 'active',
             https_checked_at: checkedAt,
-            message: `https://${check.domain} Edge HTTPS 证书有效且公网连通正常！`,
+            message: `https://${check.domain} HTTPS 证书有效且公网连通正常`,
           });
         }
         if (body.client_probe === 'error') {
@@ -1690,8 +1690,8 @@ export function createWorkerHandler(testOptions = {}) {
             https_status: 'error',
             https_checked_at: checkedAt,
             message: detail
-              ? `https://${check.domain} 暂未连通 (${detail})，请确认已在 Cloudflare 控制台将该域名添加到本 Worker 的 Custom Domains`
-              : `https://${check.domain} 暂未连通，请确认已在 Cloudflare 控制台将该域名添加到本 Worker 的 Custom Domains`,
+              ? `https://${check.domain} 暂未连通 (${detail})，请确认已在 Cloudflare 控制台完成 Custom Domains 绑定`
+              : `https://${check.domain} 暂未连通，请确认已在 Cloudflare 控制台完成 Custom Domains 绑定`,
           });
         }
 
@@ -1712,7 +1712,7 @@ export function createWorkerHandler(testOptions = {}) {
               ok: true,
               https_status: 'active',
               https_checked_at: checkedAt,
-              message: `https://${check.domain} Edge HTTPS 证书有效且连通正常！`,
+              message: `https://${check.domain} HTTPS 证书有效且连通正常`,
             });
           }
           await db
@@ -1723,7 +1723,7 @@ export function createWorkerHandler(testOptions = {}) {
             ok: false,
             https_status: 'error',
             https_checked_at: checkedAt,
-            message: `访问返回 HTTP ${res.status}，请确认已在 Cloudflare 控制台将该域名添加到本 Worker 的 Custom Domains`,
+            message: `访问返回 HTTP ${res.status}，请确认已在 Cloudflare 控制台完成 Custom Domains 绑定`,
           });
         } catch (err) {
           await db
@@ -1734,7 +1734,7 @@ export function createWorkerHandler(testOptions = {}) {
             ok: false,
             https_status: 'error',
             https_checked_at: checkedAt,
-            message: `HTTPS 暂未连通 (${summarizeProbeError(err)})，请确认该域名已绑定到本 Worker 的 Custom Domains`,
+            message: `HTTPS 暂未连通 (${summarizeProbeError(err)})，请确认该域名已完成 Custom Domains 绑定`,
           });
         }
       }

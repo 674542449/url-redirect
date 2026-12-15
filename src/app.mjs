@@ -1663,7 +1663,7 @@ export function createApp(options = {}) {
           https_status: 'active',
           https_checked_at: checkedAt,
           resolvedIps,
-          message: `HTTPS 证书有效且服务连通正常！(解析 IP: ${resolvedIps.join(', ')})`,
+          message: `HTTPS 证书有效且连通正常 (解析 IP: ${resolvedIps.join(', ')})`,
         };
       }
       stmts.updateDomainHttpsStatus.run('error', checkedAt, domain);
@@ -2500,11 +2500,11 @@ export function createApp(options = {}) {
 
   function sendLandingOr404(res, { host, isRoot, slug }) {
     const status = isRoot ? 200 : 404;
-    const title = isRoot ? host : '未找到该链接 (404)';
-    const heading = isRoot ? host : '链接不存在或已停用';
+    const title = isRoot ? host : '404 - 页面不存在';
+    const heading = isRoot ? host : '资源不存在或已停用';
     const desc = isRoot
-      ? '域名跳转服务运行正常。'
-      : `未找到路径 "/${escapeHtml(slug)}" 对应的跳转规则，请检查链接拼写是否正确。`;
+      ? '当前域名路由服务运行正常。'
+      : `未找到路径 "/${escapeHtml(slug)}" 对应的访问规则，请核实访问地址。`;
 
     const html = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -2520,7 +2520,7 @@ export function createApp(options = {}) {
       display: flex;
       align-items: center;
       justify-content: center;
-      background: #f8fafc;
+      background: #f5f7fa;
       color: #0f172a;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       padding: 24px;
@@ -2530,31 +2530,34 @@ export function createApp(options = {}) {
       width: 100%;
       background: #ffffff;
       border: 1px solid #e2e8f0;
-      border-radius: 16px;
+      border-radius: 10px;
       padding: 36px 32px;
       text-align: center;
-      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04);
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
     }
     .badge {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 48px;
-      height: 48px;
-      border-radius: 12px;
+      min-width: 52px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 6px;
       background: ${isRoot ? '#eff6ff' : '#fef2f2'};
-      color: ${isRoot ? '#2563eb' : '#dc2626'};
-      font-weight: 700;
-      font-size: 18px;
-      margin-bottom: 16px;
+      border: 1px solid ${isRoot ? '#bfdbfe' : '#fecaca'};
+      color: ${isRoot ? '#1d4ed8' : '#b91c1c'};
+      font-weight: 600;
+      font-size: 13px;
+      letter-spacing: 0.04em;
+      margin-bottom: 18px;
     }
-    h1 { font-size: 20px; font-weight: 600; margin-bottom: 10px; word-break: break-all; }
+    h1 { font-size: 19px; font-weight: 600; margin-bottom: 10px; word-break: break-all; }
     p { font-size: 14px; color: #64748b; line-height: 1.6; }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="badge">${isRoot ? 'OK' : '404'}</div>
+    <div class="badge">${isRoot ? '200 OK' : '404'}</div>
     <h1>${escapeHtml(heading)}</h1>
     <p>${desc}</p>
   </div>
@@ -2580,23 +2583,23 @@ export function createApp(options = {}) {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>短链接路由管理后台</title>
+  <title>路由管理控制台</title>
   <style>
     :root {
-      --bg: #f1f5f9;
+      --bg: #f5f7fa;
       --surface: #ffffff;
       --border: #e2e8f0;
       --text: #0f172a;
       --muted: #64748b;
-      --primary: #2563eb;
-      --primary-hover: #1d4ed8;
-      --danger: #dc2626;
+      --primary: #1d4ed8;
+      --primary-hover: #1e40af;
+      --danger: #b91c1c;
       --danger-bg: #fef2f2;
-      --success: #16a34a;
-      --success-bg: #dcfce7;
-      --warn-bg: #fef9c3;
-      --warn-text: #854d0e;
-      --radius: 12px;
+      --success: #15803d;
+      --success-bg: #f0fdf4;
+      --warn-bg: #fffbeb;
+      --warn-text: #92400e;
+      --radius: 8px;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -2606,6 +2609,7 @@ export function createApp(options = {}) {
       font-size: 14px;
       line-height: 1.5;
       min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
     }
     .hidden { display: none !important; }
     button, input, select, textarea { font-family: inherit; font-size: 14px; }
@@ -2614,7 +2618,7 @@ export function createApp(options = {}) {
       background: var(--surface);
       border-bottom: 1px solid var(--border);
       padding: 0 24px;
-      height: 60px;
+      height: 58px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -2622,26 +2626,27 @@ export function createApp(options = {}) {
       top: 0;
       z-index: 20;
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; letter-spacing: -0.01em; color: var(--text); }
     .brand-icon {
-      width: 32px;
-      height: 32px;
-      border-radius: 8px;
-      background: var(--primary);
-      color: #fff;
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      background: #0f172a;
+      color: #ffffff;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      font-size: 15px;
+      flex-shrink: 0;
     }
     .domain-pill {
       font-weight: 500;
       font-size: 12px;
-      background: #eff6ff;
-      color: var(--primary);
-      padding: 3px 10px;
-      border-radius: 999px;
-      border: 1px solid #bfdbfe;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #f1f5f9;
+      color: #475569;
+      padding: 2px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
     }
     .nav-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
@@ -2688,20 +2693,20 @@ export function createApp(options = {}) {
     .auth-card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 16px;
+      border-radius: 10px;
       padding: 32px;
       width: 100%;
-      max-width: 440px;
-      box-shadow: 0 8px 28px rgba(15, 23, 42, 0.05);
+      max-width: 420px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
     }
-    .auth-card h2 { font-size: 20px; margin-bottom: 6px; }
+    .auth-card h2 { font-size: 19px; font-weight: 600; margin-bottom: 6px; }
     .auth-sub { color: var(--muted); font-size: 13px; margin-bottom: 22px; line-height: 1.6; }
     .lock-alert {
       background: var(--danger-bg);
       border: 1px solid #fecaca;
       color: #991b1b;
       padding: 14px 16px;
-      border-radius: 10px;
+      border-radius: 8px;
       font-size: 13px;
       line-height: 1.6;
     }
@@ -2717,18 +2722,18 @@ export function createApp(options = {}) {
     .stats-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 16px;
-      margin-bottom: 20px;
+      gap: 14px;
+      margin-bottom: 18px;
     }
     .stat-card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 18px 20px;
+      padding: 16px 20px;
     }
-    .stat-label { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
-    .stat-value { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
-    .stat-extra { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .stat-label { color: var(--muted); font-size: 12px; font-weight: 500; margin-bottom: 6px; }
+    .stat-value { font-size: 24px; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+    .stat-extra { font-size: 12px; color: var(--muted); margin-top: 6px; }
 
     .toolbar {
       background: var(--surface);
@@ -2820,15 +2825,15 @@ export function createApp(options = {}) {
       font-weight: 600;
       white-space: nowrap;
     }
-    .tag-302 { background: #eff6ff; color: #1d4ed8; }
-    .tag-301 { background: var(--warn-bg); color: var(--warn-text); }
+    .tag-302 { background: #eff6ff; color: #1d4ed8; border: 1px solid #dbeafe; }
+    .tag-301 { background: var(--warn-bg); color: var(--warn-text); border: 1px solid #fde68a; }
     .tag-locked { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; font-size: 11px; padding: 1px 6px; }
-    .tag-safe { background: var(--success-bg); color: #15803d; font-size: 11px; padding: 1px 7px; }
-    .tag-failover { background: #fef9c3; color: #854d0e; border: 1px solid #fde047; font-size: 11px; padding: 1px 7px; }
-    .tag-dead { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; font-size: 11px; padding: 1px 7px; }
-    .tag-domain { background: #f3e8ff; color: #7e22ce; border: 1px solid #e9d5ff; font-size: 11px; padding: 1px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .tag-xcard { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; font-size: 11px; padding: 1px 7px; }
-    .clicks-num { font-weight: 700; font-size: 14px; }
+    .tag-safe { background: var(--success-bg); color: #15803d; border: 1px solid #bbf7d0; font-size: 11px; padding: 1px 7px; }
+    .tag-failover { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; font-size: 11px; padding: 1px 7px; }
+    .tag-dead { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; font-size: 11px; padding: 1px 7px; }
+    .tag-domain { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; font-size: 11px; padding: 1px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .tag-xcard { background: #f0f9ff; color: #0369a1; border: 1px solid #bae6fd; font-size: 11px; padding: 1px 7px; }
+    .clicks-num { font-weight: 600; font-size: 14px; font-variant-numeric: tabular-nums; }
     .time-sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
 
     .switch { position: relative; display: inline-block; width: 38px; height: 22px; }
@@ -2870,13 +2875,14 @@ export function createApp(options = {}) {
     }
     .modal {
       background: var(--surface);
-      border-radius: 16px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
       width: 100%;
       max-width: 580px;
       max-height: 90vh;
       overflow-y: auto;
       padding: 24px;
-      box-shadow: 0 20px 45px rgba(15, 23, 42, 0.18);
+      box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
     }
     .modal-lg { max-width: 760px; }
     dialog.native-dialog {
@@ -3036,42 +3042,47 @@ export function createApp(options = {}) {
 <body>
   <header class="navbar">
     <div class="brand">
-      <span class="brand-icon">↗</span>
-      <span>域名跳转管理后台</span>
+      <span class="brand-icon" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+          <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+        </svg>
+      </span>
+      <span>路由管理控制台</span>
       <span id="domainBadge" class="domain-pill"></span>
     </div>
     <div id="navActions" class="nav-actions hidden">
-      <button id="domainsBtn" class="btn btn-outline btn-sm" type="button">域名与 HTTPS</button>
-      <button id="securityBtn" class="btn btn-outline btn-sm" type="button">安全与日志</button>
-      <button id="exportBtn" class="btn btn-outline btn-sm" type="button">导出备份</button>
-      <button id="importBtn" class="btn btn-outline btn-sm" type="button">导入</button>
+      <button id="domainsBtn" class="btn btn-outline btn-sm" type="button">域名管理</button>
+      <button id="securityBtn" class="btn btn-outline btn-sm" type="button">安全与审计</button>
+      <button id="exportBtn" class="btn btn-outline btn-sm" type="button">导出配置</button>
+      <button id="importBtn" class="btn btn-outline btn-sm" type="button">导入配置</button>
       <input id="importFileInput" type="file" accept=".json,application/json" class="hidden" />
-      <button id="logoutBtn" class="btn btn-outline btn-sm" type="button">退出</button>
+      <button id="logoutBtn" class="btn btn-outline btn-sm" type="button">退出登录</button>
     </div>
   </header>
 
   <section id="lockedView" class="center-wrap hidden">
     <div class="auth-card">
-      <h2>后台已安全锁定</h2>
-      <p class="auth-sub">为防止默认密码或弱口令导致后台被入侵，系统已自动阻断所有登录请求。</p>
+      <h2>控制台已锁定</h2>
+      <p class="auth-sub">系统检测到管理员密码未配置或不符合安全强度要求，已暂停登录服务。</p>
       <div class="lock-alert">
-        请在服务器的 <code>.env</code> 文件或 Docker 环境变量中配置至少 <strong>8 位</strong>的强密码 <code>ADMIN_PASSWORD</code>（禁止使用 <code>admin123</code>、<code>12345678</code> 等常见弱口令），然后重启容器生效。
+        请在服务器的 <code>.env</code> 文件或容器环境变量中配置不少于 <strong>8 位</strong> 的高强度密码 <code>ADMIN_PASSWORD</code>（禁止使用常见弱口令），完成后重启服务生效。
       </div>
     </div>
   </section>
 
   <section id="loginView" class="center-wrap hidden">
     <div class="auth-card">
-      <h2>管理员登录</h2>
-      <p class="auth-sub">请输入后台管理密码（连续输错 5 次将自动锁定当前 IP）</p>
+      <h2>控制台登录</h2>
+      <p class="auth-sub">请输入管理员凭证以访问系统。</p>
       <form id="loginForm">
         <div class="form-group">
-          <label class="form-label" for="passwordInput">后台管理密码</label>
-          <input id="passwordInput" type="password" class="input" placeholder="请输入管理密码" required autocomplete="current-password" />
+          <label class="form-label" for="passwordInput">管理员密码</label>
+          <input id="passwordInput" type="password" class="input" placeholder="请输入管理员密码" required autocomplete="current-password" />
         </div>
         <div id="loginTotpGroup" class="form-group hidden">
           <label class="form-label" for="loginTotpInput">两步验证动态口令 (2FA)</label>
-          <input id="loginTotpInput" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" class="input" placeholder="手机身份验证器 6 位数字" autocomplete="one-time-code" />
+          <input id="loginTotpInput" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" class="input" placeholder="请输入 6 位动态验证码" autocomplete="one-time-code" />
         </div>
         <button id="loginSubmitBtn" type="submit" class="btn btn-primary" style="width: 100%; padding: 10px;">登 录</button>
       </form>
@@ -3081,47 +3092,47 @@ export function createApp(options = {}) {
   <main id="dashboardView" class="container hidden">
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="stat-label">自定义路由总数</div>
+        <div class="stat-label">路由规则总数</div>
         <div id="statTotalLinks" class="stat-value">0</div>
-        <div id="statActiveLinks" class="stat-extra">启用中 0 条 · 已加锁 0 条</div>
+        <div id="statActiveLinks" class="stat-extra">启用 0 条 · 锁定 0 条</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">链接健康与自动切换</div>
-        <div id="statHealthStatus" class="stat-value" style="font-size: 19px; padding-top: 4px;">待巡检</div>
-        <div id="statHealthExtra" class="stat-extra">自动检测失效域名并切换备用</div>
+        <div class="stat-label">链路健康状态</div>
+        <div id="statHealthStatus" class="stat-value" style="font-size: 18px; padding-top: 4px;">待检测</div>
+        <div id="statHealthExtra" class="stat-extra">定时检测目标可用性并自动故障切换</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">累计独立 IP 点击量</div>
+        <div class="stat-label">独立访客访问量</div>
         <div id="statTotalClicks" class="stat-value">0</div>
-        <div class="stat-extra">同 IP 去重 · 已自动过滤常见爬虫</div>
+        <div class="stat-extra">按独立 IP 去重统计（已过滤爬虫）</div>
       </div>
-      <div class="stat-card" style="cursor: pointer;" id="securityStatCard" title="点击查看安全防护设置与操作审计日志">
-        <div class="stat-label">防篡改安全状态（点击查看日志）</div>
-        <div id="statSecStatus" class="stat-value" style="font-size: 19px; padding-top: 4px;">检测中...</div>
-        <div id="statSecExtra" class="stat-extra">查看近期登录 IP 与自动切换日志</div>
+      <div class="stat-card" style="cursor: pointer;" id="securityStatCard" title="查看安全配置与操作审计日志">
+        <div class="stat-label">安全与审计状态</div>
+        <div id="statSecStatus" class="stat-value" style="font-size: 18px; padding-top: 4px;">加载中...</div>
+        <div id="statSecExtra" class="stat-extra">点击查看会话状态与操作审计日志</div>
       </div>
     </div>
 
     <div class="toolbar">
       <div class="toolbar-left">
         <div class="search-box">
-          <input id="searchInput" type="search" class="input" placeholder="搜索路径、域名、目标网址或备注..." />
+          <input id="searchInput" type="search" class="input" placeholder="搜索路径、域名、目标地址或备注" />
         </div>
         <select id="domainFilterSelect" class="select" style="width: auto; min-width: 145px;">
-          <option value="all">全部生效域名</option>
-          <option value="*">全部通用 (*)</option>
+          <option value="all">全部域名</option>
+          <option value="*">通用规则 (*)</option>
         </select>
-        <select id="healthFilterSelect" class="select" style="width: auto; min-width: 145px;">
+        <select id="healthFilterSelect" class="select" style="width: auto; min-width: 155px;">
           <option value="all">全部健康状态</option>
-          <option value="abnormal">仅看失效 / 已切备用</option>
-          <option value="multi">仅看多备用池路由</option>
+          <option value="abnormal">仅显示异常或已切换</option>
+          <option value="multi">仅显示多线路规则</option>
         </select>
-        <select id="copyDomainSelect" class="select hidden" title="选择复制通用短链时使用的自定义域名" style="width: auto; min-width: 170px;"></select>
+        <select id="copyDomainSelect" class="select hidden" title="选择复制通用路由时使用的域名" style="width: auto; min-width: 170px;"></select>
       </div>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-        <button id="checkAllHealthBtn" class="btn btn-outline" type="button">立即检测存活</button>
+        <button id="checkAllHealthBtn" class="btn btn-outline" type="button">全量健康检测</button>
         <button id="refreshBtn" class="btn btn-outline" type="button">刷新</button>
-        <button id="createBtn" class="btn btn-primary" type="button">+ 新建自定义跳转</button>
+        <button id="createBtn" class="btn btn-primary" type="button">+ 新建规则</button>
       </div>
     </div>
 
@@ -3130,29 +3141,29 @@ export function createApp(options = {}) {
         <table>
           <thead>
             <tr>
-              <th>自定义路径</th>
-              <th>当前生效目标地址 / 备用池状态</th>
-              <th>跳转方式</th>
-              <th>访问统计 (点击 / 最近访问)</th>
-              <th>启用</th>
-              <th style="text-align: right;">防篡改 / 操作</th>
+              <th>访问路径</th>
+              <th>目标地址与状态</th>
+              <th>重定向类型</th>
+              <th>访问统计</th>
+              <th>启用状态</th>
+              <th style="text-align: right;">操作</th>
             </tr>
           </thead>
           <tbody id="linksTableBody"></tbody>
         </table>
       </div>
       <div id="emptyState" class="empty-state hidden">
-        暂无跳转规则，点击右上角「+ 新建自定义跳转」添加第一条短链接吧！
+        暂无路由规则，请点击右上角「新建规则」进行添加。
       </div>
     </div>
   </main>
 
-  <!-- 新建 / 编辑短链弹窗 -->
+  <!-- 新建 / 编辑路由规则弹窗 -->
   <div id="linkModal" class="modal-backdrop hidden">
     <div class="modal">
       <div class="modal-header">
-        <h3 id="modalTitle">新建自定义跳转</h3>
-        <button id="closeModalBtn" class="btn btn-outline btn-sm" type="button">✕</button>
+        <h3 id="modalTitle">新建路由规则</h3>
+        <button id="closeModalBtn" class="btn btn-outline btn-sm" type="button" aria-label="关闭">关闭</button>
       </div>
       <form id="linkForm">
         <input id="editOldSlug" type="hidden" />
@@ -3161,107 +3172,107 @@ export function createApp(options = {}) {
         <div class="form-group">
           <div class="form-label">
             <label for="domainSelect">生效域名</label>
-            <button id="manageDomainsShortcutBtn" type="button" class="link-btn">+ 添加自定义 HTTPS 域名</button>
+            <button id="manageDomainsShortcutBtn" type="button" class="link-btn">管理绑定域名</button>
           </div>
           <select id="domainSelect" class="select">
             <option value="*">全部已绑定域名通用 (*)</option>
           </select>
-          <div class="form-hint">选择「全部通用 (*)」则所有已绑定域名访问该路径都生效；也可指定某个自定义域名独立跳转不同地址。</div>
+          <div class="form-hint">选择「全部已绑定域名通用 (*)」将对所有已绑定域名生效，也可指定单一域名独立配置。</div>
         </div>
 
         <div class="form-group">
           <div class="form-label">
-            <label for="slugInput">自定义路径后缀 *</label>
-            <button id="randomSlugBtn" type="button" class="link-btn">随机生成短码</button>
+            <label for="slugInput">访问路径 *</label>
+            <button id="randomSlugBtn" type="button" class="link-btn">随机生成</button>
           </div>
           <div class="slug-input-group">
             <span id="slugOriginPrefix" class="slug-prefix"></span>
-            <input id="slugInput" type="text" placeholder="例如 abc 或 download（填 @ 代表域名首页）" required />
+            <input id="slugInput" type="text" placeholder="输入路径标识，例如 promo（填写 @ 表示根路径）" required />
           </div>
         </div>
 
         <div class="form-group">
           <div class="form-label">
-            <label for="urlInput">目标跳转网址（支持填多个备用网址，每行 1 个）*</label>
-            <span id="candidateCountHint" style="font-size: 12px; color: var(--primary); font-weight: 400;">共 1 个网址</span>
+            <label for="urlInput">目标地址（每行一个，支持配置多条备用线路）*</label>
+            <span id="candidateCountHint" style="font-size: 12px; color: var(--primary); font-weight: 400;">共 1 条目标地址</span>
           </div>
-          <textarea id="urlInput" class="textarea" rows="4" placeholder="https://主域名.cloudfront.net/download?channel=xxx&#10;https://备用域名1.cloudfront.net/download?channel=xxx&#10;https://备用域名2.cloudfront.net/download?channel=xxx" required></textarea>
-          <div class="form-hint">按从上到下优先级生效：默认使用第 1 个正常网址；系统定时自动检测，一旦当前网址打不开、超时或报错，自动无缝切换至下一个正常网址！</div>
+          <textarea id="urlInput" class="textarea" rows="4" placeholder="https://primary.example.com/path&#10;https://backup.example.com/path" required></textarea>
+          <div class="form-hint">按自上而下顺序优先匹配；系统定时巡检发现主地址异常时将自动切换至下一可用地址。</div>
           <div id="editTargetsHealthBox" class="target-health-list hidden"></div>
         </div>
 
         <div class="form-group">
-          <label class="form-label" for="statusCodeSelect">跳转类型</label>
+          <label class="form-label" for="statusCodeSelect">重定向状态码</label>
           <select id="statusCodeSelect" class="select">
-            <option value="302">302 临时跳转（强烈推荐：自动切换备用链接后全网立即生效，不被浏览器缓存）</option>
-            <option value="301">301 永久跳转（仅适合永不更换的固定网址，浏览器会缓存旧地址）</option>
+            <option value="302">302 临时重定向（推荐，变更目标或故障切换后即时生效）</option>
+            <option value="301">301 永久重定向（浏览器将缓存目标地址，仅适用于固定链接）</option>
           </select>
         </div>
 
         <div class="form-group">
-          <label class="form-label" for="noteInput">备注说明（选填）</label>
-          <input id="noteInput" type="text" class="input" placeholder="例如：渠道包下载主备池 / 落地页" maxlength="200" />
+          <label class="form-label" for="noteInput">备注（选填）</label>
+          <input id="noteInput" type="text" class="input" placeholder="选填，用于记录该规则的业务用途" maxlength="200" />
         </div>
 
         <div class="form-group">
-          <label class="form-label" for="twitterBotUrlInput">X / Twitter 爬虫专用 302 地址（选填，用于卡片显示指定域名）</label>
-          <input id="twitterBotUrlInput" type="text" class="input" placeholder="例如：https://card.yourdomain.com/page（留空则不区分爬虫）" maxlength="2048" />
-          <div class="form-hint">仅当 X / Twitter 抓取卡片爬虫 (Twitterbot) 访问时单独返回 302 到此地址（且不计入点击统计）；真实用户点击仍照常跳转上方目标网址。</div>
+          <label class="form-label" for="twitterBotUrlInput">社交爬虫独立重定向地址（X / Twitterbot，选填）</label>
+          <input id="twitterBotUrlInput" type="text" class="input" placeholder="https://card.example.com/page（留空则不区分爬虫）" maxlength="2048" />
+          <div class="form-hint">仅针对 X / Twitter 爬虫 (Twitterbot) 返回 302 重定向且不计入访问统计；普通访客按主目标地址跳转。</div>
         </div>
 
         <div class="form-group checkbox-row">
           <input id="smartRouteCheckbox" type="checkbox" checked style="width: 16px; height: 16px;" />
-          <label for="smartRouteCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">开启「客户端极速测速选线」（填多个备用网址时，由访客浏览器现场并发挑选当地最快可用线路，自动绕过地区被墙域名）</label>
+          <label for="smartRouteCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">启用多线路客户端优选（配置多条目标地址时，由客户端并发选择可用线路）</label>
         </div>
 
         <div class="form-group checkbox-row">
           <input id="wechatTipCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
-          <label for="wechatTipCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">微信 / QQ 内打开时提示「在系统浏览器中打开」（适合安装包下载或易被微信拦截的落地页）</label>
+          <label for="wechatTipCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">内置浏览器引导（在微信 / QQ 内打开时提示使用系统浏览器访问）</label>
         </div>
 
         <div class="form-group checkbox-row">
           <input id="lockLinkCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
-          <label for="lockLinkCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">保存后开启「防篡改锁」（禁止人工误改或删除，不影响系统在上方备用池内自动切换）</label>
+          <label for="lockLinkCheckbox" style="font-size: 13px; color: #0f172a; cursor: pointer;">启用保护锁（锁定后禁止编辑或删除，不影响自动故障切换）</label>
         </div>
 
         <div id="editExtraOptions" class="form-group checkbox-row hidden">
           <input id="resetClicksCheckbox" type="checkbox" style="width: 16px; height: 16px;" />
-          <label for="resetClicksCheckbox" style="font-size: 13px; color: #475569; cursor: pointer;">同时清零该链接的历史点击统计</label>
+          <label for="resetClicksCheckbox" style="font-size: 13px; color: #475569; cursor: pointer;">重置该规则的历史访问统计</label>
         </div>
 
         <div class="modal-footer">
           <button id="cancelModalBtn" class="btn btn-outline" type="button">取消</button>
-          <button id="saveLinkBtn" class="btn btn-primary" type="submit">保存设置</button>
+          <button id="saveLinkBtn" class="btn btn-primary" type="submit">保存</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- 安全中心、自动巡检设置与操作审计日志弹窗 -->
+  <!-- 安全与审计设置弹窗 -->
   <div id="securityModal" class="modal-backdrop hidden">
     <div class="modal modal-lg">
       <div class="modal-header">
-        <h3>安全中心、自动巡检与审计日志</h3>
-        <button id="closeSecurityModalBtn" class="btn btn-outline btn-sm" type="button">✕</button>
+        <h3>安全与审计</h3>
+        <button id="closeSecurityModalBtn" class="btn btn-outline btn-sm" type="button" aria-label="关闭">关闭</button>
       </div>
 
       <div class="sec-box">
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
           <div>
-            <div style="font-weight: 700; font-size: 15px;">链接失效自动巡检频率</div>
+            <div style="font-weight: 600; font-size: 14px;">健康巡检周期</div>
             <div style="font-size: 12px; color: var(--muted); margin-top: 2px;">
-              后台自动定时检测所有启用链接的连通性（零文件流下载，不耗流量），发现失效立即切换至备用正常网址。
+              定时检测启用中规则的目标可用性，主地址不可达时自动切换至备用线路。
             </div>
           </div>
           <div style="display: flex; gap: 8px; align-items: center;">
             <select id="patrolIntervalSelect" class="select" style="width: auto; padding: 6px 10px; font-size: 13px;">
-              <option value="60">每 1 分钟巡检一次</option>
-              <option value="180">每 3 分钟巡检一次 (推荐)</option>
-              <option value="300">每 5 分钟巡检一次</option>
-              <option value="600">每 10 分钟巡检一次</option>
-              <option value="0">关闭后台自动巡检</option>
+              <option value="60">每 1 分钟</option>
+              <option value="180">每 3 分钟（推荐）</option>
+              <option value="300">每 5 分钟</option>
+              <option value="600">每 10 分钟</option>
+              <option value="0">暂停自动巡检</option>
             </select>
-            <button id="savePatrolConfigBtn" type="button" class="btn btn-primary btn-sm">保存频率</button>
+            <button id="savePatrolConfigBtn" type="button" class="btn btn-primary btn-sm">保存</button>
           </div>
         </div>
       </div>
@@ -3269,42 +3280,42 @@ export function createApp(options = {}) {
       <div class="sec-box">
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
           <div>
-            <div style="font-weight: 700; font-size: 15px;">两步验证 (2FA 手机动态口令) <span id="totpBadge" class="tag"></span></div>
+            <div style="font-weight: 600; font-size: 14px;">两步验证 (TOTP 2FA) <span id="totpBadge" class="tag"></span></div>
             <div style="font-size: 12px; color: var(--muted); margin-top: 4px;">
-              开启后，即使后台密码意外泄露，没有你手机验证器上每 30 秒刷新一次的 6 位验证码也绝对无法登录后台。
+              启用后，登录控制台需同时校验管理员密码与基于时间的一次性动态口令 (TOTP)。
             </div>
           </div>
           <div style="display: flex; gap: 8px;">
-            <button id="startSetup2faBtn" type="button" class="btn btn-primary btn-sm hidden">开启两步验证</button>
+            <button id="startSetup2faBtn" type="button" class="btn btn-primary btn-sm hidden">启用两步验证</button>
             <button id="showDisable2faBtn" type="button" class="btn btn-outline btn-sm hidden">关闭两步验证</button>
-            <button id="logoutAllDevicesBtn" type="button" class="btn btn-outline btn-sm">踢出所有登录设备</button>
+            <button id="logoutAllDevicesBtn" type="button" class="btn btn-outline btn-sm">注销全部会话</button>
           </div>
         </div>
 
         <form id="enable2faForm" class="hidden" style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);">
           <div style="font-size: 13px; margin-bottom: 10px; line-height: 1.6;">
-            1. 打开手机上的身份验证器 App（如 <strong>Microsoft Authenticator</strong>、<strong>Google Authenticator</strong> 或 <strong>iOS 密码</strong>），选择「手动输入设置密钥」：<br />
-            密钥：<code id="totpSecretDisplay" style="font-size: 14px; font-weight: 700; color: #1d4ed8;"></code>
+            请在身份验证器应用（如 Google Authenticator、Microsoft Authenticator 等）中选择手动录入密钥：<br />
+            密钥：<code id="totpSecretDisplay" style="font-size: 14px; font-weight: 600; color: #1d4ed8;"></code>
             <button id="copyTotpSecretBtn" type="button" class="link-btn" style="margin-left: 8px;">复制密钥</button>
           </div>
           <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 10px;">
-            <input id="enable2faPw" type="password" class="input" placeholder="输入当前后台登录密码" required />
-            <input id="enable2faCode" type="text" inputmode="numeric" maxlength="6" class="input" placeholder="输入手机显示的 6 位验证码" required />
+            <input id="enable2faPw" type="password" class="input" placeholder="当前管理员密码" required />
+            <input id="enable2faCode" type="text" inputmode="numeric" maxlength="6" class="input" placeholder="6 位动态验证码" required />
           </div>
-          <button type="submit" class="btn btn-primary btn-sm">验证并正式启用 2FA</button>
+          <button type="submit" class="btn btn-primary btn-sm">验证并启用</button>
         </form>
 
         <form id="disable2faForm" class="hidden" style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border);">
           <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 10px;">
-            <input id="disable2faPw" type="password" class="input" placeholder="输入当前后台登录密码" required />
-            <input id="disable2faCode" type="text" inputmode="numeric" maxlength="6" class="input" placeholder="输入当前手机 6 位验证码" required />
+            <input id="disable2faPw" type="password" class="input" placeholder="当前管理员密码" required />
+            <input id="disable2faCode" type="text" inputmode="numeric" maxlength="6" class="input" placeholder="6 位动态验证码" required />
           </div>
           <button type="submit" class="btn btn-danger-ghost btn-sm" style="border: 1px solid #fecaca;">确认关闭两步验证</button>
         </form>
       </div>
 
       <div>
-        <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">最近 100 条后台登录、自动故障切换与链接修改记录</div>
+        <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">操作审计日志（最近 100 条）</div>
         <div id="auditListWrap" class="audit-list"></div>
       </div>
     </div>
@@ -3313,29 +3324,28 @@ export function createApp(options = {}) {
   <!-- 自定义域名与自动 HTTPS 证书管理原生弹窗 -->
   <dialog id="domainsModal" class="native-dialog modal modal-lg" aria-labelledby="domainsModalTitle" closedby="any">
     <div class="modal-header">
-      <h1 id="domainsModalTitle">自定义域名与自动 HTTPS 管理</h1>
-      <button id="closeDomainsModalBtn" class="btn btn-outline btn-sm" type="button" aria-label="关闭">✕</button>
+      <h1 id="domainsModalTitle">域名管理</h1>
+      <button id="closeDomainsModalBtn" class="btn btn-outline btn-sm" type="button" aria-label="关闭">关闭</button>
     </div>
 
     <div class="sec-box">
-      <div style="font-weight: 700; font-size: 14px; margin-bottom: 6px;">如何绑定新域名并自动开启 HTTPS？</div>
+      <div style="font-weight: 600; font-size: 14px; margin-bottom: 6px;">域名接入说明</div>
       <div style="font-size: 12px; color: #334155; line-height: 1.7;">
-        1. 在你的域名服务商（Cloudflare / 阿里云 / 腾讯云等）添加一条 <strong>A 记录</strong> 指向本服务器 IP：
-        <code id="serverIpDisplay">本服务器公网 IP</code>
+        1. 请在 DNS 服务商处添加 <strong>A 记录</strong> 指向当前服务器地址：
+        <code id="serverIpDisplay">服务器公网 IP</code>
         <button id="copyServerIpBtn" type="button" class="link-btn hidden" style="margin-left: 6px;">复制 IP</button><br />
-        2. 在下方输入你的域名点击「添加域名」（系统将仅允许已添加域名自动签发证书，拦截陌生域名和 IP 直连扫描）。<br />
-        3. 点击列表中的 <strong>「检测 / 签发 HTTPS」</strong>，服务器将自动申请受信任的免费 SSL 证书并永久自动续期（若开启 Cloudflare 代理请设 SSL 模式为「完全(严格) Full (Strict)」）。
+        2. 在下方录入并添加域名后，点击「检测 / 签发 HTTPS」完成连通性验证及证书签发（若使用代理转发，请将 SSL 模式设为 Full Strict）。
       </div>
     </div>
 
     <form id="addDomainForm" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px;">
-      <input id="newDomainInput" type="text" class="input" style="flex: 2; min-width: 200px;" placeholder="输入新域名，例如 go.yourdomain.com" required autofocus />
+      <input id="newDomainInput" type="text" class="input" style="flex: 2; min-width: 200px;" placeholder="输入域名，例如 link.example.com" required autofocus />
       <input id="newDomainNoteInput" type="text" class="input" style="flex: 1; min-width: 140px;" placeholder="备注（选填）" maxlength="120" />
       <button id="addDomainSubmitBtn" type="submit" class="btn btn-primary">+ 添加域名</button>
     </form>
 
     <div>
-      <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">已绑定域名列表（自动支持 HTTPS）</div>
+      <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">已绑定域名</div>
       <div id="domainsListWrap" class="domain-list"></div>
     </div>
   </dialog>
@@ -3555,7 +3565,7 @@ export function createApp(options = {}) {
         var targets = item.targets || [];
         return targets.map(function (t, idx) {
           var mark = t.url === item.url ? '[当前生效] ' : '';
-          var st = t.healthy === true ? '✓ 正常' : (t.healthy === false ? '✗ 失效' : '• 待检');
+          var st = t.healthy === true ? '正常' : (t.healthy === false ? '异常' : '待检测');
           return '#' + (idx + 1) + ' ' + mark + st + ' (' + (t.last_status || '待检测') + ') - ' + readableUrl(t.url);
         }).join(LF);
       }
@@ -3593,8 +3603,8 @@ export function createApp(options = {}) {
         if (filtered.length === 0) {
           emptyEl.classList.remove('hidden');
           emptyEl.textContent = allLinks.length === 0
-            ? '暂无跳转规则，点击右上角「+ 新建自定义跳转」添加第一条短链接吧！'
-            : '没有找到匹配筛选条件的跳转规则';
+            ? '暂无路由规则，请点击右上角「新建规则」进行添加。'
+            : '未找到符合筛选条件的路由规则。';
           return;
         }
         emptyEl.classList.add('hidden');
@@ -3618,13 +3628,13 @@ export function createApp(options = {}) {
           a.href = getFullShortUrl(item.slug, item);
           a.target = '_blank';
           a.rel = 'noopener noreferrer';
-          a.textContent = item.slug === '@' ? '/ (域名首页)' : ('/' + item.slug);
+          a.textContent = item.slug === '@' ? '/ (根路径)' : ('/' + item.slug);
           slugWrap.appendChild(a);
 
           if (item.locked) {
             var lockTag = document.createElement('span');
             lockTag.className = 'tag tag-locked';
-            lockTag.textContent = '已锁防改';
+            lockTag.textContent = '已锁定';
             slugWrap.appendChild(lockTag);
           }
 
@@ -3667,22 +3677,22 @@ export function createApp(options = {}) {
             badge.className = 'tag tag-dead';
             var activeTarget = (item.targets && item.targets[item.active_index]) || {};
             badge.textContent = h.total > 1
-              ? ('全部失效 (0/' + h.total + ')')
-              : ('已失效 · ' + (activeTarget.last_status || '不可达'));
+              ? ('全部异常 (0/' + h.total + ')')
+              : ('异常 · ' + (activeTarget.last_status || '不可达'));
             urlTop.appendChild(badge);
           } else if (h.total > 1) {
             if (item.active_index > 0) {
               badge.className = 'tag tag-failover';
-              badge.textContent = '已切备用 #' + (item.active_index + 1) + ' (' + (h.total - h.deadCount) + '/' + h.total + ' 可用)';
+              badge.textContent = '已切备用 #' + (item.active_index + 1) + ' (' + (h.total - h.deadCount) + '/' + h.total + ')';
             } else if (h.deadCount > 0) {
               badge.className = 'tag tag-failover';
               badge.textContent = '主用正常 (' + (h.total - h.deadCount) + '/' + h.total + ' 可用)';
             } else if (h.checkedCount > 0) {
               badge.className = 'tag tag-safe';
-              badge.textContent = '主备 ' + h.total + '/' + h.total + ' 正常';
+              badge.textContent = h.total + '/' + h.total + ' 正常';
             } else {
               badge.className = 'tag tag-302';
-              badge.textContent = '共 ' + h.total + ' 个候选';
+              badge.textContent = '共 ' + h.total + ' 条线路';
             }
             urlTop.appendChild(badge);
           } else if (h.checkedCount > 0 && h.healthyCount === 1) {
@@ -3694,8 +3704,8 @@ export function createApp(options = {}) {
           if (item.twitter_bot_url) {
             var xBadge = document.createElement('span');
             xBadge.className = 'tag tag-xcard';
-            xBadge.textContent = 'X卡片分流';
-            xBadge.title = 'X / Twitter 爬虫 (Twitterbot) 单独 302 跳转至: ' + readableUrl(item.twitter_bot_url);
+            xBadge.textContent = '爬虫分流';
+            xBadge.title = 'X / Twitter 爬虫 (Twitterbot) 独立 302 目标: ' + readableUrl(item.twitter_bot_url);
             urlTop.appendChild(xBadge);
           }
 
@@ -3736,7 +3746,7 @@ export function createApp(options = {}) {
                 method: 'PATCH',
                 body: { domain: item.domain || '*', slug: item.slug, enabled: chk.checked }
               });
-              showToast(chk.checked ? '已启用跳转' : '已暂停该跳转');
+              showToast(chk.checked ? '规则已启用' : '规则已停用');
               await loadLinks();
             } catch (err) {
               chk.checked = !chk.checked;
@@ -3757,11 +3767,11 @@ export function createApp(options = {}) {
           probeOneBtn.type = 'button';
           probeOneBtn.className = 'btn btn-outline btn-sm';
           probeOneBtn.style.marginRight = '6px';
-          probeOneBtn.textContent = '测活';
-          probeOneBtn.title = '立即检测该路径下所有候选网址并自动切换';
+          probeOneBtn.textContent = '检测';
+          probeOneBtn.title = '检测该规则下所有候选目标并自动故障切换';
           probeOneBtn.onclick = async function () {
             probeOneBtn.disabled = true;
-            probeOneBtn.textContent = '...';
+            probeOneBtn.textContent = '检测中';
             try {
               var res = await apiFetch('/health-check', {
                 method: 'POST',
@@ -3769,15 +3779,15 @@ export function createApp(options = {}) {
               });
               showToast(
                 res.switchedRoutes > 0
-                  ? '检测到失效，已自动切换至正常备用网址！'
-                  : (res.unhealthyRoutes > 0 ? '警告：该路径下的目标网址已失效！' : '检测正常')
+                  ? '检测到主线路异常，已自动切换至备用线路'
+                  : (res.unhealthyRoutes > 0 ? '检测异常：当前目标地址不可用' : '目标地址检测正常')
               , res.unhealthyRoutes > 0);
               await loadLinks();
             } catch (err) {
               showToast(err.message, true);
             } finally {
               probeOneBtn.disabled = false;
-              probeOneBtn.textContent = '测活';
+              probeOneBtn.textContent = '检测';
             }
           };
 
@@ -3792,7 +3802,7 @@ export function createApp(options = {}) {
                 method: 'PATCH',
                 body: { domain: item.domain || '*', slug: item.slug, locked: !item.locked }
               });
-              showToast(item.locked ? '已解除锁定，现在可以编辑' : '已开启防篡改锁定');
+              showToast(item.locked ? '已解除保护锁定' : '已开启保护锁定');
               await loadLinks();
             } catch (err) {
               showToast(err.message, true);
@@ -3813,9 +3823,9 @@ export function createApp(options = {}) {
           delBtn.textContent = '删除';
           delBtn.disabled = Boolean(item.locked);
           delBtn.onclick = async function () {
-            var pathText = item.slug === '@' ? '域名首页 (/)' : ('/' + item.slug);
+            var pathText = item.slug === '@' ? '根路径 (/)' : ('/' + item.slug);
             var label = item.domain && item.domain !== '*' ? (item.domain + pathText) : pathText;
-            if (!window.confirm('确定要删除跳转规则 "' + label + '" 吗？')) return;
+            if (!window.confirm('确认删除路由规则 "' + label + '"？')) return;
             try {
               await apiFetch('/links', {
                 method: 'DELETE',
@@ -3852,10 +3862,10 @@ export function createApp(options = {}) {
           syncDomainControls();
           document.getElementById('statTotalLinks').textContent = data.stats.totalLinks.toLocaleString();
           var domainSuffix = data.stats.totalDomains > 0
-            ? (' · ' + data.stats.activeDomains + ' 个 HTTPS 域名')
+            ? (' · ' + data.stats.activeDomains + ' 个绑定域名')
             : '';
           document.getElementById('statActiveLinks').textContent =
-            '启用中 ' + data.stats.activeLinks + ' 条 · 已加锁 ' + (data.stats.lockedLinks || 0) + ' 条' + domainSuffix;
+            '启用 ' + data.stats.activeLinks + ' 条 · 锁定 ' + (data.stats.lockedLinks || 0) + ' 条' + domainSuffix;
           document.getElementById('statTotalClicks').textContent = data.stats.totalClicks.toLocaleString();
 
           if (data.patrol) {
@@ -3866,31 +3876,31 @@ export function createApp(options = {}) {
             var swCnt = data.stats.failoverActiveCount || 0;
 
             if (deadCnt > 0) {
-              hEl.textContent = deadCnt + ' 条路由无可用链接';
-              hEl.style.color = '#dc2626';
+              hEl.textContent = deadCnt + ' 条规则目标不可用';
+              hEl.style.color = '#b91c1c';
             } else if (swCnt > 0) {
-              hEl.textContent = '已自动切换 ' + swCnt + ' 条备用';
-              hEl.style.color = '#d97706';
+              hEl.textContent = swCnt + ' 条已切换至备用';
+              hEl.style.color = '#b45309';
             } else {
-              hEl.textContent = data.patrol.lastPatrolAt ? '全部路由正常' : '守护运行中';
-              hEl.style.color = '#16a34a';
+              hEl.textContent = data.patrol.lastPatrolAt ? '全部线路正常' : '巡检监控中';
+              hEl.style.color = '#15803d';
             }
 
             var intervalLabel = currentPatrolInterval > 0
-              ? ('每 ' + Math.round(currentPatrolInterval / 60) + ' 分钟自动巡检')
-              : '自动巡检已关闭';
+              ? ('巡检周期：每 ' + Math.round(currentPatrolInterval / 60) + ' 分钟')
+              : '自动巡检已暂停';
             hExtra.textContent = intervalLabel + (data.patrol.lastPatrolAt ? (' · 上次: ' + formatTime(data.patrol.lastPatrolAt)) : '');
           }
 
           if (data.security) {
             var secEl = document.getElementById('statSecStatus');
             var secExtra = document.getElementById('statSecExtra');
-            secEl.textContent = data.security.totpEnabled ? '2FA 双重保护已开启' : '基础密码保护 (点此设2FA)';
-            secEl.style.color = data.security.totpEnabled ? '#16a34a' : '#2563eb';
+            secEl.textContent = data.security.totpEnabled ? '已启用两步验证 (2FA)' : '密码认证（未启用 2FA）';
+            secEl.style.color = data.security.totpEnabled ? '#15803d' : '#1d4ed8';
             var failCnt = data.security.recentFailedLogins24h || 0;
             secExtra.textContent =
-              '在线设备 ' + data.security.activeSessions + ' 台 · 24h 拦截异常登录 ' + failCnt + ' 次';
-            secExtra.style.color = failCnt > 0 ? '#dc2626' : '#64748b';
+              '在线会话 ' + data.security.activeSessions + ' · 近 24 小时拦截异常登录 ' + failCnt + ' 次';
+            secExtra.style.color = failCnt > 0 ? '#b91c1c' : '#64748b';
           }
           renderTable();
         } catch (err) {
@@ -3915,13 +3925,13 @@ export function createApp(options = {}) {
         var lines = raw.split(LF).map(function (s) { return s.trim(); }).filter(Boolean);
         var n = lines.length;
         document.getElementById('candidateCountHint').textContent =
-          n > 1 ? ('已配置 ' + n + ' 个主备网址 (自动故障切换)') : '共 1 个网址';
+          n > 1 ? ('已配置 ' + n + ' 条主备线路') : '共 1 条目标地址';
       }
 
       function openModal(editItem) {
         var modal = document.getElementById('linkModal');
         var isEdit = Boolean(editItem);
-        document.getElementById('modalTitle').textContent = isEdit ? '编辑跳转规则与备用池' : '新建自定义跳转';
+        document.getElementById('modalTitle').textContent = isEdit ? '编辑路由规则' : '新建路由规则';
         document.getElementById('editOldSlug').value = isEdit ? editItem.slug : '';
         document.getElementById('editOldDomain').value = isEdit ? (editItem.domain || '*') : '';
         document.getElementById('slugInput').value = isEdit ? editItem.slug : '';
@@ -3954,11 +3964,11 @@ export function createApp(options = {}) {
               right.style.whiteSpace = 'nowrap';
               right.style.fontWeight = '600';
               if (t.healthy === true) {
-                right.style.color = '#16a34a';
-                right.textContent = (t.url === editItem.url ? '[当前使用] ' : '') + '✓ ' + (t.last_status || '正常');
+                right.style.color = '#15803d';
+                right.textContent = (t.url === editItem.url ? '[当前生效] ' : '') + '正常 (' + (t.last_status || '200') + ')';
               } else if (t.healthy === false) {
-                right.style.color = '#dc2626';
-                right.textContent = '✗ ' + (t.last_status || '已失效');
+                right.style.color = '#b91c1c';
+                right.textContent = '异常 (' + (t.last_status || '不可达') + ')';
               } else {
                 right.style.color = '#64748b';
                 right.textContent = '待检测';
@@ -4004,7 +4014,7 @@ export function createApp(options = {}) {
           var empty = document.createElement('div');
           empty.className = 'domain-item';
           empty.style.color = '#64748b';
-          empty.textContent = '暂未添加自定义域名，请在上方输入框添加你的第一个域名。';
+          empty.textContent = '暂未添加自定义域名，请在上方输入框添加。';
           wrap.appendChild(empty);
           return;
         }
@@ -4149,7 +4159,7 @@ export function createApp(options = {}) {
           ipEl.textContent = serverPublicIp;
           copyIpBtn.classList.remove('hidden');
         } else {
-          ipEl.textContent = '你的服务器公网 IP';
+          ipEl.textContent = '当前服务器公网 IP';
           copyIpBtn.classList.add('hidden');
         }
         renderDomainsList();
@@ -4157,7 +4167,6 @@ export function createApp(options = {}) {
 
       async function openDomainsModal() {
         var dlg = document.getElementById('domainsModal');
-        document.getElementById('linkModal').classList.add('hidden');
         document.getElementById('securityModal').classList.add('hidden');
         if (!dlg.open) {
           dlg.showModal();
@@ -4171,23 +4180,23 @@ export function createApp(options = {}) {
 
       function actionLabel(act) {
         var map = {
-          AUTO_FAILOVER: '⚡ 失效自动切换备用链接',
-          PATROL_CONFIG: '修改自动巡检频率',
-          DOMAIN_ADD: '添加自定义 HTTPS 域名',
-          DOMAIN_TOGGLE: '启停自定义域名',
+          AUTO_FAILOVER: '自动故障切换',
+          PATROL_CONFIG: '修改健康巡检周期',
+          DOMAIN_ADD: '添加自定义域名',
+          DOMAIN_TOGGLE: '变更域名状态',
           DOMAIN_DELETE: '删除自定义域名',
-          LOGIN_SUCCESS: '登录成功',
+          LOGIN_SUCCESS: '管理员登录',
           LOGIN_FAILED: '登录失败拦截',
           LOGOUT: '退出登录',
-          LOGOUT_ALL: '踢出全部设备',
-          TOTP_ENABLE: '开启 2FA 双重验证',
-          TOTP_DISABLE: '关闭 2FA 验证',
-          LINK_CREATE: '新建跳转链接',
-          LINK_UPDATE: '修改跳转链接',
-          LINK_TOGGLE: '切换链接启停',
-          LINK_LOCK: '变更防篡改锁',
-          LINK_DELETE: '删除跳转链接',
-          LINK_IMPORT: '批量导入链接'
+          LOGOUT_ALL: '注销全部会话',
+          TOTP_ENABLE: '启用两步验证 (2FA)',
+          TOTP_DISABLE: '关闭两步验证 (2FA)',
+          LINK_CREATE: '新建路由规则',
+          LINK_UPDATE: '更新路由规则',
+          LINK_TOGGLE: '变更规则状态',
+          LINK_LOCK: '变更保护锁状态',
+          LINK_DELETE: '删除路由规则',
+          LINK_IMPORT: '批量导入规则'
         };
         return map[act] || act;
       }
@@ -4266,19 +4275,19 @@ export function createApp(options = {}) {
       document.getElementById('checkAllHealthBtn').onclick = async function () {
         var btn = document.getElementById('checkAllHealthBtn');
         btn.disabled = true;
-        btn.textContent = '正在巡检...';
+        btn.textContent = '检测中...';
         try {
           var res = await apiFetch('/health-check', { method: 'POST', body: {} });
           showToast(
-            '巡检完成：共检测 ' + res.checkedRoutes + ' 条路由，自动切换备用 ' +
-            res.switchedRoutes + ' 条' + (res.unhealthyRoutes > 0 ? ('，完全失效 ' + res.unhealthyRoutes + ' 条') : '')
+            '检测完成：共检测 ' + res.checkedRoutes + ' 条规则，自动切换 ' +
+            res.switchedRoutes + ' 条' + (res.unhealthyRoutes > 0 ? ('，不可用 ' + res.unhealthyRoutes + ' 条') : '')
           , res.unhealthyRoutes > 0);
           await loadLinks();
         } catch (err) {
           showToast(err.message, true);
         } finally {
           btn.disabled = false;
-          btn.textContent = '立即检测存活';
+          btn.textContent = '全量健康检测';
         }
       };
 
@@ -4287,7 +4296,7 @@ export function createApp(options = {}) {
         try {
           await apiFetch('/health-check/config', { method: 'PUT', body: { interval_sec: sec } });
           currentPatrolInterval = sec;
-          showToast(sec === 0 ? '已关闭后台自动巡检' : '自动巡检频率已更新');
+          showToast(sec === 0 ? '已暂停自动健康巡检' : '健康巡检周期已更新');
           await loadLinks();
         } catch (err) {
           showToast(err.message, true);
@@ -4326,13 +4335,13 @@ export function createApp(options = {}) {
       };
 
       document.getElementById('logoutAllDevicesBtn').onclick = async function () {
-        if (!window.confirm('确定要强制踢出所有已登录设备（包括当前浏览器）吗？')) return;
+        if (!window.confirm('确认注销全部已登录会话（含当前浏览器）？')) return;
         await apiFetch('/logout-all', { method: 'POST' });
         closeModal();
         var sess = await apiFetch('/session');
         sessionRequiresTotp = Boolean(sess.totpRequired);
         showView('login');
-        showToast('已注销全部登录设备');
+        showToast('已注销全部登录会话');
       };
 
       document.getElementById('domainsBtn').onclick = openDomainsModal;
@@ -4364,7 +4373,7 @@ export function createApp(options = {}) {
           });
           document.getElementById('newDomainInput').value = '';
           document.getElementById('newDomainNoteInput').value = '';
-          showToast('域名添加成功！配置好 A 记录后点击「检测 / 签发 HTTPS」即可自动生效');
+          showToast('域名已添加，请配置 A 记录后点击「检测 / 签发 HTTPS」完成验证');
           await loadDomainsOnly();
           await loadLinks();
         } catch (err) {
@@ -4415,7 +4424,7 @@ export function createApp(options = {}) {
           document.getElementById('enable2faPw').value = '';
           document.getElementById('enable2faCode').value = '';
           sessionRequiresTotp = true;
-          showToast('两步验证 (2FA) 已成功开启！');
+          showToast('两步验证 (2FA) 已启用');
           await openSecurityModal();
           await loadLinks();
         } catch (err) {
@@ -4504,10 +4513,10 @@ export function createApp(options = {}) {
             payload.old_domain = oldDomain || '*';
             payload.reset_clicks = document.getElementById('resetClicksCheckbox').checked;
             await apiFetch('/links', { method: 'PUT', body: payload });
-            showToast(lines.length > 1 ? '已保存（后台正自动核验主备链接存活）' : '跳转规则已更新');
+            showToast(lines.length > 1 ? '规则已更新，系统正在后台检测目标可用性' : '规则已更新');
           } else {
             await apiFetch('/links', { method: 'POST', body: payload });
-            showToast(lines.length > 1 ? '新建成功（后台正自动核验主备链接存活）' : '新建跳转成功');
+            showToast(lines.length > 1 ? '规则已创建，系统正在后台检测目标可用性' : '规则已创建');
           }
           closeModal();
           await loadLinks();
@@ -4717,12 +4726,12 @@ export function createApp(options = {}) {
   </style>
 </head>
 <body>
-  <div class="arrow-bar">点击右上角 ··· 在浏览器打开 ↗</div>
+  <div class="arrow-bar">请点击右上角菜单选择浏览器打开</div>
   <div class="card">
-    <h1>为保障顺畅访问与下载</h1>
-    <div class="step"><span class="num">1</span><span>点击屏幕右上角的 <strong>···</strong> 菜单按钮</span></div>
-    <div class="step"><span class="num">2</span><span>选择 <strong>「在默认浏览器中打开」</strong> 即可立即进入</span></div>
-    <button id="copyUrlBtn" class="copy-btn" type="button">或者点此复制链接到浏览器打开</button>
+    <h1>请使用系统浏览器访问</h1>
+    <div class="step"><span class="num">1</span><span>点击页面右上角 <strong>···</strong> 菜单按钮</span></div>
+    <div class="step"><span class="num">2</span><span>选择 <strong>「在默认浏览器中打开」</strong> 以继续访问</span></div>
+    <button id="copyUrlBtn" class="copy-btn" type="button">复制链接地址</button>
     <div id="copyTip" class="tip"></div>
   </div>
   <script nonce="${nonce}">
@@ -4731,7 +4740,7 @@ export function createApp(options = {}) {
       document.getElementById('copyUrlBtn').onclick = function () {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(target).then(function () {
-            document.getElementById('copyTip').textContent = '已复制成功！请打开系统浏览器粘贴访问';
+            document.getElementById('copyTip').textContent = '链接已复制，请粘贴至系统浏览器访问。';
           }).catch(function () {
             window.prompt('请手动复制链接:', target);
           });
@@ -4781,7 +4790,7 @@ export function createApp(options = {}) {
   <meta name="robots" content="noindex, nofollow" />
   ${preconnectTags}
   <noscript><meta http-equiv="refresh" content="0;url=${primaryEscaped}" /></noscript>
-  <title>正在进入...</title>
+  <title>正在跳转</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -4790,30 +4799,30 @@ export function createApp(options = {}) {
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      background: #f8fafc;
+      background: #f5f7fa;
       color: #334155;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       padding: 24px;
     }
     .hidden { display: none !important; }
     .spinner {
-      width: 32px;
-      height: 32px;
-      border: 3px solid #e2e8f0;
-      border-top-color: #2563eb;
+      width: 30px;
+      height: 30px;
+      border: 2.5px solid #e2e8f0;
+      border-top-color: #1d4ed8;
       border-radius: 50%;
       animation: spin 0.7s linear infinite;
       margin-bottom: 14px;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
-    .status-txt { font-size: 14px; color: #64748b; }
+    .status-txt { font-size: 14px; color: #475569; }
     .manual-box {
       margin-top: 22px;
       max-width: 360px;
       width: 100%;
       text-align: center;
     }
-    .manual-tip { font-size: 12px; color: #94a3b8; margin-bottom: 10px; }
+    .manual-tip { font-size: 12px; color: #64748b; margin-bottom: 10px; }
     .line-btn {
       display: block;
       width: 100%;
@@ -4821,8 +4830,8 @@ export function createApp(options = {}) {
       margin-bottom: 8px;
       background: #ffffff;
       border: 1px solid #cbd5e1;
-      border-radius: 10px;
-      color: #2563eb;
+      border-radius: 8px;
+      color: #1d4ed8;
       text-decoration: none;
       font-size: 14px;
       font-weight: 500;
@@ -4832,10 +4841,10 @@ export function createApp(options = {}) {
 <body>
   <div id="loadingBox" class="hidden" style="display:flex;flex-direction:column;align-items:center;">
     <div class="spinner"></div>
-    <div class="status-txt">正在为您优选最快可用线路...</div>
+    <div class="status-txt">正在检测可用线路，请稍候...</div>
   </div>
   <div id="manualLines" class="manual-box hidden">
-    <div class="manual-tip">若当前网络较慢未自动跳转，可点击下方备用线路直达：</div>
+    <div class="manual-tip">若页面未自动跳转，请选择以下线路访问：</div>
     <div id="lineBtns"></div>
   </div>
   <script nonce="${nonce}">
@@ -4866,7 +4875,7 @@ export function createApp(options = {}) {
         a.className = 'line-btn';
         a.href = u;
         a.rel = 'noopener noreferrer';
-        a.textContent = '点击进入备用线路 ' + (idx + 1);
+        a.textContent = '访问线路 ' + (idx + 1);
         listEl.appendChild(a);
       });
       setTimeout(function () {
