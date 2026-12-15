@@ -1833,7 +1833,35 @@ export function renderAdminHtmlResponse(adminPath) {
             verifyBtn.disabled = true;
             verifyBtn.textContent = '检测中...';
             try {
-              var res = await apiFetch('/domains/verify', { method: 'POST', body: { domain: d.domain } });
+              var payload = { domain: d.domain };
+              var isCurrentHttpsHost =
+                window.location.protocol === 'https:' &&
+                d.domain.toLowerCase() === window.location.hostname.toLowerCase();
+
+              // 在 Cloudflare Workers 下由浏览器端发起真实公网探活，避免同 Zone Worker 自调用触发 522 误报
+              if (!isCurrentHttpsHost) {
+                try {
+                  var probeRes = await fetch('https://' + d.domain + '/healthz', {
+                    method: 'GET',
+                    mode: 'cors',
+                    cache: 'no-store',
+                    credentials: 'omit'
+                  });
+                  var probeJson = null;
+                  try { probeJson = await probeRes.json(); } catch (e) {}
+                  if (probeRes.ok && probeJson && probeJson.status === 'ok' && probeJson.runtime === 'cloudflare-workers') {
+                    payload.client_probe = 'active';
+                  } else {
+                    payload.client_probe = 'error';
+                    payload.client_error = probeRes.ok ? '目标未指向当前短链 Worker' : ('HTTP ' + probeRes.status);
+                  }
+                } catch (probeErr) {
+                  payload.client_probe = 'error';
+                  payload.client_error = 'HTTPS 连接失败或尚未绑定 Custom Domain';
+                }
+              }
+
+              var res = await apiFetch('/domains/verify', { method: 'POST', body: payload });
               showToast(res.message, !res.ok);
               await loadDomainsOnly();
               await loadLinks();
@@ -2301,7 +2329,7 @@ export function renderAdminHtmlResponse(adminPath) {
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
       'X-Robots-Tag': 'noindex, nofollow',
-      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; connect-src 'self' https:; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
     },
   });
 }

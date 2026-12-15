@@ -130,6 +130,7 @@ test('CF Workers 基础与安全：健康检查、CSP Nonce 内嵌脚本无语�
   try {
     const health = await callWorker(worker, env, 'https://go.example.com/healthz');
     assert.equal(health.status, 200);
+    assert.equal(health.headers.get('access-control-allow-origin'), '*');
     assert.equal((await health.json()).runtime, 'cloudflare-workers');
 
     const defaultAdmin = await callWorker(worker, env, 'https://go.example.com/admin');
@@ -285,6 +286,27 @@ test('CF Workers 核心路由：独立 IP 去重且重复 IP 0 次 UPDATE 写库
     const addDomJson = await addDom.json();
     assert.equal(addDomJson.domain.https_status, 'active');
     assert.equal(addDomJson.domain.cf_domain_id, 'cf-dom-999');
+
+    // 验证通过同域 HTTPS 自身直判与浏览器端 client_probe 上报（彻底避开 CF Workers 自调 522）
+    const selfVerify = await (
+      await callWorker(worker, env, 'https://main.example.com/admin/api/domains/verify', {
+        method: 'POST',
+        headers: authed,
+        body: JSON.stringify({ domain: 'main.example.com' }),
+      })
+    ).json();
+    assert.equal(selfVerify.ok, true);
+    assert.equal(selfVerify.https_status, 'active');
+
+    const clientVerify = await (
+      await callWorker(worker, env, 'https://main.example.com/admin/api/domains/verify', {
+        method: 'POST',
+        headers: authed,
+        body: JSON.stringify({ domain: 'vip.example.com', client_probe: 'active' }),
+      })
+    ).json();
+    assert.equal(clientVerify.ok, true);
+    assert.equal(clientVerify.https_status, 'active');
 
     // 2. 创建通用路由 (*) 与专属域名路由 (vip.example.com) + X 爬虫分流 + 微信引导
     await callWorker(worker, env, 'https://main.example.com/admin/api/links', {

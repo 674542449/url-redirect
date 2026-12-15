@@ -1586,6 +1586,51 @@ export function createWorkerHandler(testOptions = {}) {
         if (Number(existing.enabled) === 0) return jsonResponse({ error: '该域名当前处于停用状态' }, 400);
 
         const checkedAt = new Date().toISOString();
+
+        // 1. 当前请求本身就通过该域名的 HTTPS 到达本 Worker，直接证明 Edge HTTPS 与路由均已生效
+        if (reqCtx.isHttps && reqCtx.url.hostname.toLowerCase() === check.domain) {
+          await db
+            .prepare('UPDATE custom_domains SET https_status = ?, https_checked_at = ? WHERE domain = ?')
+            .bind('active', checkedAt, check.domain)
+            .run();
+          return jsonResponse({
+            ok: true,
+            https_status: 'active',
+            https_checked_at: checkedAt,
+            message: `https://${check.domain} Edge HTTPS 证书有效且当前已正常连通！`,
+          });
+        }
+
+        // 2. 接受来自管理员浏览器的公网真实探活结果（绕开 Cloudflare Workers 内部自调用被跳过的 522 机制）
+        if (body.client_probe === 'active') {
+          await db
+            .prepare('UPDATE custom_domains SET https_status = ?, https_checked_at = ? WHERE domain = ?')
+            .bind('active', checkedAt, check.domain)
+            .run();
+          return jsonResponse({
+            ok: true,
+            https_status: 'active',
+            https_checked_at: checkedAt,
+            message: `https://${check.domain} Edge HTTPS 证书有效且公网连通正常！`,
+          });
+        }
+        if (body.client_probe === 'error') {
+          await db
+            .prepare('UPDATE custom_domains SET https_status = ?, https_checked_at = ? WHERE domain = ?')
+            .bind('error', checkedAt, check.domain)
+            .run();
+          const detail = stripInvisibleChars(body.client_error || '').slice(0, 120);
+          return jsonResponse({
+            ok: false,
+            https_status: 'error',
+            https_checked_at: checkedAt,
+            message: detail
+              ? `https://${check.domain} 暂未连通 (${detail})，请确认已在 Cloudflare 控制台将该域名添加到本 Worker 的 Custom Domains`
+              : `https://${check.domain} 暂未连通，请确认已在 Cloudflare 控制台将该域名添加到本 Worker 的 Custom Domains`,
+          });
+        }
+
+        // 3. 服务端直接探活兜底（仅当非浏览器直调 API 时使用）
         try {
           const res = await fetchImpl(`https://${check.domain}/healthz`, {
             method: 'GET',
@@ -2260,7 +2305,14 @@ export function createWorkerHandler(testOptions = {}) {
       };
 
       if (pathname === '/healthz') {
-        return jsonResponse({ status: 'ok', runtime: 'cloudflare-workers' });
+        const corsHeaders = {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+        };
+        if (method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: corsHeaders });
+        }
+        return jsonResponse({ status: 'ok', runtime: 'cloudflare-workers' }, 200, corsHeaders);
       }
 
       const isAdminAllowed = !cfg.ipAllowlist || cfg.ipAllowlist.has(clientIp);
