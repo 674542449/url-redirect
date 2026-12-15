@@ -1838,14 +1838,17 @@ export function renderAdminHtmlResponse(adminPath) {
                 window.location.protocol === 'https:' &&
                 d.domain.toLowerCase() === window.location.hostname.toLowerCase();
 
-              // 在 Cloudflare Workers 下由浏览器端发起真实公网探活，避免同 Zone Worker 自调用触发 522 误报
+              // 在 Cloudflare Workers 下由浏览器端发起真实公网探活（10 秒硬超时），避免同 Zone Worker 自调用触发 522 误报
               if (!isCurrentHttpsHost) {
+                var probeCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                var probeTimer = probeCtrl ? setTimeout(function () { probeCtrl.abort(); }, 10000) : null;
                 try {
                   var probeRes = await fetch('https://' + d.domain + '/healthz', {
                     method: 'GET',
                     mode: 'cors',
                     cache: 'no-store',
-                    credentials: 'omit'
+                    credentials: 'omit',
+                    signal: probeCtrl ? probeCtrl.signal : undefined
                   });
                   var probeJson = null;
                   try { probeJson = await probeRes.json(); } catch (e) {}
@@ -1857,7 +1860,11 @@ export function renderAdminHtmlResponse(adminPath) {
                   }
                 } catch (probeErr) {
                   payload.client_probe = 'error';
-                  payload.client_error = 'HTTPS 连接失败或尚未绑定 Custom Domain';
+                  payload.client_error = (probeErr && probeErr.name === 'AbortError')
+                    ? '请求超时 (10s)，请检查 DNS 或 Custom Domain 绑定'
+                    : 'HTTPS 连接失败或尚未绑定 Custom Domain';
+                } finally {
+                  if (probeTimer) clearTimeout(probeTimer);
                 }
               }
 
@@ -1928,8 +1935,8 @@ export function renderAdminHtmlResponse(adminPath) {
 
       async function openDomainsModal() {
         var dlg = document.getElementById('domainsModal');
-        document.getElementById('linkModal').classList.add('hidden');
         document.getElementById('securityModal').classList.add('hidden');
+        // 原生 <dialog> 渲染在浏览器 top-layer，保留下方的 linkModal 草稿不丢失
         if (!dlg.open) dlg.showModal();
         try {
           await loadDomainsOnly();
@@ -2250,13 +2257,16 @@ export function renderAdminHtmlResponse(adminPath) {
             payload.old_domain = oldDomain || '*';
             payload.reset_clicks = document.getElementById('resetClicksCheckbox').checked;
             await apiFetch('/links', { method: 'PUT', body: payload });
-            showToast('跳转规则已更新');
+            showToast(lines.length > 1 ? '已保存（后台正自动核验主备链接存活）' : '跳转规则已更新');
           } else {
             await apiFetch('/links', { method: 'POST', body: payload });
-            showToast('新建跳转成功');
+            showToast(lines.length > 1 ? '新建成功（后台正自动核验主备链接存活）' : '新建跳转成功');
           }
           closeModal();
           await loadLinks();
+          if (lines.length > 1) {
+            setTimeout(loadLinks, 2200);
+          }
         } catch (err) {
           showToast(err.message, true);
         } finally {

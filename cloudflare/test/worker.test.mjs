@@ -119,6 +119,11 @@ test('CF Workers 基础与安全：健康检查、CSP Nonce 内嵌脚本无语�
   });
   assert.equal(ssrfBlocked.healthy, false);
 
+  const cgnatBlocked = await probeUrlHealth('http://100.100.100.200/latest/meta-data/', {
+    allowPrivate: false,
+  });
+  assert.equal(cgnatBlocked.healthy, false);
+
   const db = createMockD1();
   const worker = createWorkerHandler({ pbkdf2Iterations: 1000 });
   const env = {
@@ -496,21 +501,203 @@ test('CF Workers Cron 自动巡检故障切换与兼容 Docker 版 JSON 备份�
     assert.equal(hitAfterFailover.status, 302);
     assert.equal(hitAfterFailover.headers.get('location'), 'https://line2.example.org/dl');
 
-    // 验证多备用池在浏览器 Accept: text/html 下输出测速页脚本无语法错误
+    // 验证多备用池在真实浏览器 Accept: text/html 下输出测速页脚本无语法错误，
+    // 而爬虫 / 社交卡片抓取器 / 空 UA 即使带 Accept: text/html 也直接 302 跳转（避免被测速页拦住导致无预览卡片）
     line1Ok = true;
     await callWorker(worker, env, 'https://go.example.com/admin/api/health-check', {
       method: 'POST',
       headers: authed,
       body: JSON.stringify({ slug: 'dl' }),
     });
+    const writesBeforeSmartBots = db.metrics.totalWrites;
+    for (const botUa of [
+      'TelegramBot (like TwitterBot)',
+      'facebookexternalhit/1.1',
+      'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+      '',
+    ]) {
+      const botSmartRes = await callWorker(worker, env, 'https://go.example.com/dl', {
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          'User-Agent': botUa,
+          'CF-Connecting-IP': '198.51.100.150',
+        },
+      });
+      assert.equal(botSmartRes.status, 302, `爬虫/空UA (${botUa}) 命中 smart_route 应直接 302 跳转`);
+      assert.equal(botSmartRes.headers.get('location'), 'https://line1.example.org/dl');
+    }
+    assert.equal(db.metrics.totalWrites, writesBeforeSmartBots, '爬虫访问 smart_route 不得写入 D1');
+
     const raceRes = await callWorker(worker, env, 'https://go.example.com/dl', {
-      headers: { Accept: 'text/html,application/xhtml+xml' },
+      headers: {
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+        'CF-Connecting-IP': '198.51.100.151',
+      },
     });
     assert.equal(raceRes.status, 200);
     const raceHtml = await raceRes.text();
     const m = raceHtml.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
     assert.ok(m);
     assert.doesNotThrow(() => new vm.Script(m[1]));
+  } finally {
+    db.close();
+  }
+});
+
+test('CF Workers 深度回归：保存即异步测活切换、公平轮巡不饿死、防自锁保护与 Cron 清理过期防爆破/会话', async () => {
+  const db = createMockD1();
+  const probedUrls = [];
+  const mockFetch = async (url) => {
+    const s = String(url);
+    probedUrls.push(s);
+    if (s.includes('dead-first.example.org')) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    return new Response('OK', { status: 200 });
+  };
+
+  // 将单轮上限设为 2，验证超过上限时按「从未检测 -> 最久未检测」公平轮巡
+  const worker = createWorkerHandler({
+    pbkdf2Iterations: 1000,
+    fetchImpl: mockFetch,
+    maxUrlsPerPatrol: 2,
+  });
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: 'StrongCfPassword#2026!',
+    ADMIN_PATH: '/admin',
+    PRIMARY_DOMAINS: 'main.example.com',
+    HEALTH_CHECK_INTERVAL_SEC: '180',
+  };
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+    'CF-Connecting-IP': '203.0.113.88',
+  };
+
+  try {
+    const login = await callWorker(worker, env, 'https://main.example.com/admin/api/login', {
+      method: 'POST',
+      headers: baseHeaders,
+      body: JSON.stringify({ password: 'StrongCfPassword#2026!' }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...baseHeaders, Cookie: cookie };
+
+    // 1. 新增自定义域名 ops.example.com，然后通过 ops.example.com 访问后台，验证禁止停用/删除当前管理域名（防自锁）
+    const addOps = await callWorker(worker, env, 'https://main.example.com/admin/api/domains', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ domain: 'ops.example.com', note: '备用后台域' }),
+    });
+    assert.equal(addOps.status, 201);
+
+    const selfToggle = await callWorker(worker, env, 'https://ops.example.com/admin/api/domains/toggle', {
+      method: 'PATCH',
+      headers: authed,
+      body: JSON.stringify({ domain: 'ops.example.com', enabled: false }),
+    });
+    assert.equal(selfToggle.status, 400);
+
+    const selfDelete = await callWorker(worker, env, 'https://ops.example.com/admin/api/domains', {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ domain: 'ops.example.com' }),
+    });
+    assert.equal(selfDelete.status, 400);
+
+    // 2. 新建多备用链（首链 403、次链 200），无需等待 Cron，保存时通过 ctx.waitUntil 自动测活并切至次链
+    const createRes = await callWorker(worker, env, 'https://main.example.com/admin/api/links', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        domain: '*',
+        slug: 'instant',
+        urls: ['https://dead-first.example.org/a', 'https://alive-second.example.org/b'],
+        smart_route: false,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    const hitInstant = await callWorker(worker, env, 'https://main.example.com/instant', {
+      headers: {
+        'CF-Connecting-IP': '198.51.100.33',
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) Safari/604.1',
+      },
+    });
+    assert.equal(hitInstant.status, 302);
+    assert.equal(hitInstant.headers.get('location'), 'https://alive-second.example.org/b');
+
+    // 3. 通过导入新增 2 条未检测的多备用链（共 4 个全新 URL），测试单轮上限=2 的公平轮巡
+    const imp = await callWorker(worker, env, 'https://main.example.com/admin/api/import', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        links: [
+          {
+            domain: '*',
+            slug: 'fair-a',
+            targets: [{ url: 'https://fair-1.example.org/1' }, { url: 'https://fair-2.example.org/2' }],
+          },
+          {
+            domain: '*',
+            slug: 'fair-b',
+            targets: [{ url: 'https://fair-3.example.org/3' }, { url: 'https://fair-4.example.org/4' }],
+          },
+        ],
+      }),
+    });
+    assert.equal((await imp.json()).imported, 2);
+
+    // 顺便插入一条过期会话与一条过期防爆破记录，验证 Cron 自动清理
+    await db
+      .prepare('INSERT INTO sessions (token_hash, pw_fingerprint, ip, ua, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind('expired-tok-hash-1', 'fp-1', '198.51.100.9', 'test', 1, 2)
+      .run();
+    await db
+      .prepare('INSERT INTO login_attempts (ip, count, first_at, locked_until) VALUES (?, ?, ?, ?)')
+      .bind('198.51.100.99', 5, 1, 2)
+      .run();
+
+    probedUrls.length = 0;
+    const c1 = createWaitUntilCollector();
+    await worker.scheduled({ cron: '*/3 * * * *' }, env, c1.ctx);
+    await c1.flush();
+    assert.equal(probedUrls.length, 2, '第 1 轮 Cron 最多检测 maxUrlsPerPatrol=2 个从未检测的 URL');
+
+    // 模拟 3 分钟后下一轮 Cron 到期（将 last_patrol_at 回拨 4 分钟）
+    await db
+      .prepare("UPDATE settings SET value = ? WHERE key = 'last_patrol_at'")
+      .bind(new Date(Date.now() - 4 * 60 * 1000).toISOString())
+      .run();
+
+    const c2 = createWaitUntilCollector();
+    await worker.scheduled({ cron: '*/3 * * * *' }, env, c2.ctx);
+    await c2.flush();
+    assert.equal(probedUrls.length, 4, '第 2 轮 Cron 应优先覆盖另外 2 个从未检测的 URL');
+    const uniqueProbed = new Set(probedUrls);
+    for (const expected of [
+      'https://fair-1.example.org/1',
+      'https://fair-2.example.org/2',
+      'https://fair-3.example.org/3',
+      'https://fair-4.example.org/4',
+    ]) {
+      assert.ok(uniqueProbed.has(expected), `两轮公平轮巡后应覆盖 ${expected}`);
+    }
+
+    const expiredSess = await db
+      .prepare('SELECT token_hash FROM sessions WHERE token_hash = ?')
+      .bind('expired-tok-hash-1')
+      .first();
+    assert.equal(expiredSess, null, 'Cron 应自动清理过期会话');
+    const expiredAttempt = await db
+      .prepare('SELECT ip FROM login_attempts WHERE ip = ?')
+      .bind('198.51.100.99')
+      .first();
+    assert.equal(expiredAttempt, null, 'Cron 应自动清理已解封的过期防爆破记录');
   } finally {
     db.close();
   }

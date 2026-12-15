@@ -119,6 +119,11 @@ function isPrivateOrReservedHost(host) {
   ) {
     return true;
   }
+  const m100 = clean.match(/^100\.(\d+)\./);
+  if (m100) {
+    const second = Number(m100[1]);
+    if (second >= 64 && second <= 127) return true;
+  }
   const m172 = clean.match(/^172\.(\d+)\./);
   if (m172) {
     const second = Number(m172[1]);
@@ -225,7 +230,7 @@ async function sha256Hex(str) {
   return bytesToHex(new Uint8Array(digest));
 }
 
-async function pbkdf2Derive(password, saltBytes, iterations = 100_000) {
+async function pbkdf2Derive(password, saltBytes, iterations = 10_000) {
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     textEncoder.encode(password),
@@ -492,10 +497,12 @@ export async function probeUrlHealth(
 export function createWorkerHandler(testOptions = {}) {
   const fetchImpl = testOptions.fetchImpl || fetch;
   const allowPrivateHealthCheck = Boolean(testOptions.allowPrivateHealthCheck);
-  const pbkdf2Iterations = Number(testOptions.pbkdf2Iterations) || 100_000;
+  // 10,000 次 PBKDF2-SHA256 耗时 < 0.5ms，彻底避免 CF Workers 免费版 10ms CPU 超时 (Error 1102)，配合 D1 分布式 5 次锁定防爆破
+  const pbkdf2Iterations = Number(testOptions.pbkdf2Iterations) || 10_000;
   const maxLoginAttempts = Number(testOptions.maxLoginAttempts) || 5;
   const loginLockoutMs = Number(testOptions.loginLockoutMs) || 15 * 60 * 1000;
   const probeTimeoutMs = Number(testOptions.probeTimeoutMs) || DEFAULT_PROBE_TIMEOUT_MS;
+  const maxUrlsPerPatrol = Number(testOptions.maxUrlsPerPatrol) || MAX_URLS_PER_PATROL;
 
   // 缓存同一密码在当前 Worker Isolate 内的 PBKDF2 衍生结果与盐值（冷启动仅算一次）
   let cachedPwSource = null;
@@ -782,7 +789,7 @@ export function createWorkerHandler(testOptions = {}) {
     return { ok: true, slug: clean };
   }
 
-  async function validateTargetUrl(db, rawUrl, reqCtx, slug, linkDomain = '*') {
+  async function validateTargetUrl(db, rawUrl, reqCtx, slug, linkDomain = '*', preloadedDomains = null) {
     if (typeof rawUrl !== 'string') return { ok: false, error: '目标跳转地址不能为空' };
     const trimmed = stripInvisibleChars(rawUrl);
     if (!trimmed) return { ok: false, error: '目标跳转地址不能为空' };
@@ -806,9 +813,13 @@ export function createWorkerHandler(testOptions = {}) {
       if (reqCtx && reqCtx.url && reqCtx.url.hostname) {
         selfHostnames.add(reqCtx.url.hostname.toLowerCase());
       }
-      const domRes = await db.prepare('SELECT domain FROM custom_domains').all();
-      for (const r of domRes.results || []) {
-        if (r && r.domain) selfHostnames.add(String(r.domain).toLowerCase());
+      if (preloadedDomains) {
+        for (const d of preloadedDomains) selfHostnames.add(String(d).toLowerCase());
+      } else {
+        const domRes = await db.prepare('SELECT domain FROM custom_domains').all();
+        for (const r of domRes.results || []) {
+          if (r && r.domain) selfHostnames.add(String(r.domain).toLowerCase());
+        }
       }
     }
 
@@ -831,7 +842,15 @@ export function createWorkerHandler(testOptions = {}) {
     return { ok: true, url: parsed.toString() };
   }
 
-  async function parseAndValidateCandidateTargets(db, body, reqCtx, slug, previousTargets = [], linkDomain = '*') {
+  async function parseAndValidateCandidateTargets(
+    db,
+    body,
+    reqCtx,
+    slug,
+    previousTargets = [],
+    linkDomain = '*',
+    preloadedDomains = null
+  ) {
     let rawLines = [];
     if (Array.isArray(body.urls) && body.urls.length > 0) {
       rawLines = body.urls.map((u) => String(u || ''));
@@ -865,7 +884,7 @@ export function createWorkerHandler(testOptions = {}) {
         lower.startsWith('vbscript:');
       if (!hasScheme && candidate.includes('.')) candidate = 'https://' + candidate;
 
-      const check = await validateTargetUrl(db, candidate, reqCtx, slug, linkDomain);
+      const check = await validateTargetUrl(db, candidate, reqCtx, slug, linkDomain, preloadedDomains);
       if (!check.ok) {
         const prefix = cleanedLines.length > 1 ? `第 ${i + 1} 行` : '';
         return { ok: false, error: prefix + check.error };
@@ -884,7 +903,14 @@ export function createWorkerHandler(testOptions = {}) {
     return { ok: true, activeUrl: preferred.url, targets };
   }
 
-  async function parseAndValidateOptionalBotUrl(db, rawUrl, reqCtx, slug, linkDomain = '*') {
+  async function parseAndValidateOptionalBotUrl(
+    db,
+    rawUrl,
+    reqCtx,
+    slug,
+    linkDomain = '*',
+    preloadedDomains = null
+  ) {
     if (rawUrl === undefined || rawUrl === null) return { ok: true, url: '' };
     const cleaned = stripInvisibleChars(String(rawUrl));
     if (!cleaned) return { ok: true, url: '' };
@@ -898,7 +924,7 @@ export function createWorkerHandler(testOptions = {}) {
       lower.startsWith('vbscript:');
     if (!hasScheme && candidate.includes('.')) candidate = 'https://' + candidate;
 
-    const check = await validateTargetUrl(db, candidate, reqCtx, slug, linkDomain);
+    const check = await validateTargetUrl(db, candidate, reqCtx, slug, linkDomain, preloadedDomains);
     if (!check.ok) return { ok: false, error: `X / Twitter 爬虫专用地址：${check.error}` };
     return { ok: true, url: check.url };
   }
@@ -1084,16 +1110,22 @@ export function createWorkerHandler(testOptions = {}) {
       return { checkedRoutes: 0, switchedRoutes: 0, unhealthyRoutes: 0 };
     }
 
-    const uniqueUrls = [];
-    const probeResults = new Map();
+    // 收集所有唯一候选 URL 并记录其最早/最久未检测时间，按「从未检测 -> 最久未检测」公平轮巡，绝不饿死靠后路由
+    const urlOldestChecked = new Map();
     for (const item of items) {
       for (const t of item.targets) {
-        if (!probeResults.has(t.url) && uniqueUrls.length < MAX_URLS_PER_PATROL) {
-          probeResults.set(t.url, null);
-          uniqueUrls.push(t.url);
+        const ts = t.last_checked_at ? Date.parse(t.last_checked_at) || 0 : 0;
+        const prev = urlOldestChecked.get(t.url);
+        if (prev === undefined || ts < prev) {
+          urlOldestChecked.set(t.url, ts);
         }
       }
     }
+    const uniqueUrls = Array.from(urlOldestChecked.entries())
+      .sort((a, b) => a[1] - b[1])
+      .slice(0, maxUrlsPerPatrol)
+      .map((entry) => entry[0]);
+    const probeResults = new Map(uniqueUrls.map((u) => [u, null]));
 
     let cursor = 0;
     const workerCount = Math.min(PROBE_CONCURRENCY, uniqueUrls.length);
@@ -1112,10 +1144,16 @@ export function createWorkerHandler(testOptions = {}) {
     });
     await Promise.all(workers);
 
+    let checkedRoutes = 0;
     let switchedRoutes = 0;
     let unhealthyRoutes = 0;
 
     for (const item of items) {
+      if (!item.targets.some((t) => probeResults.has(t.url))) {
+        continue;
+      }
+      checkedRoutes += 1;
+
       const nextTargets = item.targets.map((t) => {
         const probed = probeResults.get(t.url);
         if (!probed) return t;
@@ -1163,7 +1201,7 @@ export function createWorkerHandler(testOptions = {}) {
         .run();
     }
 
-    return { checkedRoutes: items.length, switchedRoutes, unhealthyRoutes };
+    return { checkedRoutes, switchedRoutes, unhealthyRoutes };
   }
 
   // ==========================================================================
@@ -1281,7 +1319,7 @@ export function createWorkerHandler(testOptions = {}) {
   // 管理后台 API 控制器
   // ==========================================================================
 
-  async function handleAdminApi(request, db, cfg, reqCtx) {
+  async function handleAdminApi(request, db, cfg, reqCtx, ctx) {
     const subPath = '/' + reqCtx.url.pathname.slice(cfg.apiPrefix.length);
     const method = request.method.toUpperCase();
     const cookieHeader = request.headers.get('cookie') || '';
@@ -1552,6 +1590,9 @@ export function createWorkerHandler(testOptions = {}) {
         if (Number(existing.is_primary) === 1 && nextEnabled === 0) {
           return jsonResponse({ error: '主域名受保护，禁止停用' }, 400);
         }
+        if (nextEnabled === 0 && reqCtx.url.hostname.toLowerCase() === check.domain) {
+          return jsonResponse({ error: '禁止停用当前正在访问的管理后台域名，请先切换到其他域名后再操作' }, 400);
+        }
 
         await db
           .prepare('UPDATE custom_domains SET enabled = ? WHERE domain = ?')
@@ -1573,6 +1614,9 @@ export function createWorkerHandler(testOptions = {}) {
           .first();
         if (!existing) return jsonResponse({ error: '未找到该自定义域名记录' }, 404);
         if (Number(existing.is_primary) === 1) return jsonResponse({ error: '主域名受保护，禁止删除' }, 400);
+        if (reqCtx.url.hostname.toLowerCase() === check.domain) {
+          return jsonResponse({ error: '禁止删除当前正在访问的管理后台域名，请先切换到其他域名后再操作' }, 400);
+        }
 
         const routeRow = await db
           .prepare('SELECT COUNT(*) AS cnt FROM links WHERE domain = ?')
@@ -1900,6 +1944,13 @@ export function createWorkerHandler(testOptions = {}) {
             (created.twitter_bot_url ? ` | X爬虫302: ${created.twitter_bot_url}` : ''),
           reqCtx
         );
+
+        // 配置了多个备用网址且自动巡检开启时，保存瞬间异步触发一次边缘测活（秒级切换已失效首链）
+        if (created.enabled && created.targets.length > 1 && (await getConfiguredPatrolIntervalSec(db, cfg)) > 0) {
+          const patrolJob = runHealthPatrol(db, { targetDomain: created.domain, targetSlug: created.slug }).catch(() => {});
+          if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(patrolJob);
+        }
+
         return jsonResponse({ link: created }, 201);
       }
 
@@ -2091,6 +2142,12 @@ export function createWorkerHandler(testOptions = {}) {
           diffParts.join(' | ') || '更新链接配置',
           reqCtx
         );
+
+        if (updated.enabled && updated.targets.length > 1 && (await getConfiguredPatrolIntervalSec(db, cfg)) > 0) {
+          const patrolJob = runHealthPatrol(db, { targetDomain: updated.domain, targetSlug: updated.slug }).catch(() => {});
+          if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(patrolJob);
+        }
+
         return jsonResponse({ link: updated });
       }
 
@@ -2208,6 +2265,21 @@ export function createWorkerHandler(testOptions = {}) {
         let imported = 0;
         let skipped = 0;
         const now = new Date().toISOString();
+        const pendingStmts = [];
+        const upsertSql = `INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(domain, slug) DO UPDATE SET
+                 url = excluded.url,
+                 targets_json = excluded.targets_json,
+                 status_code = excluded.status_code,
+                 clicks = MAX(links.clicks, excluded.clicks),
+                 note = excluded.note,
+                 enabled = excluded.enabled,
+                 smart_route = excluded.smart_route,
+                 wechat_tip = excluded.wechat_tip,
+                 twitter_bot_url = excluded.twitter_bot_url,
+                 updated_at = excluded.updated_at
+               WHERE links.locked = 0`;
 
         for (const raw of list) {
           if (!raw || typeof raw !== 'object') {
@@ -2224,12 +2296,12 @@ export function createWorkerHandler(testOptions = {}) {
             skipped += 1;
             continue;
           }
-          const tc = await parseAndValidateCandidateTargets(db, raw, reqCtx, sc.slug, [], dc.domain);
+          const tc = await parseAndValidateCandidateTargets(db, raw, reqCtx, sc.slug, [], dc.domain, validDomains);
           if (!tc.ok) {
             skipped += 1;
             continue;
           }
-          const bc = await parseAndValidateOptionalBotUrl(db, raw.twitter_bot_url, reqCtx, sc.slug, dc.domain);
+          const bc = await parseAndValidateOptionalBotUrl(db, raw.twitter_bot_url, reqCtx, sc.slug, dc.domain, validDomains);
           if (!bc.ok) {
             skipped += 1;
             continue;
@@ -2243,44 +2315,37 @@ export function createWorkerHandler(testOptions = {}) {
           const createdAt = sanitizeIsoDate(raw.created_at, now);
           const lastAccessedAt = raw.last_accessed_at ? sanitizeIsoDate(raw.last_accessed_at, null) : null;
 
-          const res = await db
-            .prepare(
-              `INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(domain, slug) DO UPDATE SET
-                 url = excluded.url,
-                 targets_json = excluded.targets_json,
-                 status_code = excluded.status_code,
-                 clicks = MAX(links.clicks, excluded.clicks),
-                 note = excluded.note,
-                 enabled = excluded.enabled,
-                 smart_route = excluded.smart_route,
-                 wechat_tip = excluded.wechat_tip,
-                 twitter_bot_url = excluded.twitter_bot_url,
-                 updated_at = excluded.updated_at
-               WHERE links.locked = 0`
-            )
-            .bind(
-              dc.domain,
-              sc.slug,
-              tc.activeUrl,
-              JSON.stringify(tc.targets),
-              Number(raw.status_code) === 301 ? 301 : 302,
-              safeClicks,
-              stripInvisibleChars(raw.note || '').slice(0, 200),
-              raw.enabled === 0 || raw.enabled === false ? 0 : 1,
-              raw.locked ? 1 : 0,
-              raw.smart_route === 0 || raw.smart_route === false ? 0 : 1,
-              raw.wechat_tip ? 1 : 0,
-              bc.url,
-              createdAt,
-              now,
-              lastAccessedAt
-            )
-            .run();
+          pendingStmts.push(
+            db
+              .prepare(upsertSql)
+              .bind(
+                dc.domain,
+                sc.slug,
+                tc.activeUrl,
+                JSON.stringify(tc.targets),
+                Number(raw.status_code) === 301 ? 301 : 302,
+                safeClicks,
+                stripInvisibleChars(raw.note || '').slice(0, 200),
+                raw.enabled === 0 || raw.enabled === false ? 0 : 1,
+                raw.locked ? 1 : 0,
+                raw.smart_route === 0 || raw.smart_route === false ? 0 : 1,
+                raw.wechat_tip ? 1 : 0,
+                bc.url,
+                createdAt,
+                now,
+                lastAccessedAt
+              )
+          );
+        }
 
-          if (Number(res && res.meta && res.meta.changes) > 0) imported += 1;
-          else skipped += 1;
+        // 每 50 条一个 D1 batch，大幅降低网络往返耗时
+        for (let i = 0; i < pendingStmts.length; i += 50) {
+          const chunk = pendingStmts.slice(i, i + 50);
+          const results = await db.batch(chunk);
+          for (const res of results) {
+            if (Number(res && res.meta && res.meta.changes) > 0) imported += 1;
+            else skipped += 1;
+          }
         }
 
         await writeAudit(db, 'LINK_IMPORT', 'batch', `成功导入 ${imported} 条，跳过 ${skipped} 条`, reqCtx);
@@ -2342,7 +2407,7 @@ export function createWorkerHandler(testOptions = {}) {
         if (!isAdminAllowed) {
           return renderLandingOr404({ host: url.host, isRoot: false, slug: pathname.slice(1) });
         }
-        return await handleAdminApi(request, db, cfg, reqCtx);
+        return await handleAdminApi(request, db, cfg, reqCtx, ctx);
       }
 
       if (method !== 'GET' && method !== 'HEAD') {
@@ -2442,9 +2507,15 @@ export function createWorkerHandler(testOptions = {}) {
         return renderWechatGuideResponse(url.toString());
       }
 
-      // 2. 多候选备用链接客户端并发测速选线
+      // 2. 多候选备用链接客户端并发测速选线（仅面向真实浏览器，爬虫/社交预览机器人直接走下方 302 直跳以正常生成预览卡片）
       const acceptHeader = (request.headers.get('accept') || '').toLowerCase();
-      if (method === 'GET' && link.smart_route && link.targets.length > 1 && acceptHeader.includes('text/html')) {
+      if (
+        method === 'GET' &&
+        link.smart_route &&
+        link.targets.length > 1 &&
+        acceptHeader.includes('text/html') &&
+        !isAutomatedBot(userAgent, request)
+      ) {
         let alivePool = link.targets.filter((t) => t.healthy !== false).map((t) => t.url);
         if (alivePool.length === 0) alivePool = link.targets.map((t) => t.url);
         const ordered = [link.url, ...alivePool.filter((u) => u !== link.url)].map((u) =>
@@ -2492,6 +2563,17 @@ export function createWorkerHandler(testOptions = {}) {
     if (!db) return;
     const cfg = parseEnvConfig(env);
     await ensureBootstrap(db, cfg);
+
+    const now = Date.now();
+    // 顺手清理过期的防爆破 IP 记录与过期会话，保持 D1 轻盈
+    await db
+      .batch([
+        db
+          .prepare('DELETE FROM login_attempts WHERE locked_until <= ? AND first_at < ?')
+          .bind(now, now - loginLockoutMs),
+        db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now),
+      ])
+      .catch(() => {});
 
     const intervalSec = await getConfiguredPatrolIntervalSec(db, cfg);
     if (intervalSec <= 0) return;
