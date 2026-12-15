@@ -8,3 +8,4 @@ data/
 cloudflare/wrangler.local.toml
 cloudflare/.dev.vars
 cloudflare/.wrangler/
+.wrangler/
