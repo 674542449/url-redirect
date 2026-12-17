@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS links (
   smart_route INTEGER NOT NULL DEFAULT 1,
   wechat_tip INTEGER NOT NULL DEFAULT 0,
   twitter_bot_url TEXT NOT NULL DEFAULT '',
+  non_twitter_url TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   last_accessed_at TEXT,

@@ -10,6 +10,7 @@ import {
   computeTotpCode,
   verifyTotpToken,
   probeUrlHealth,
+  isFromTwitterTraffic,
 } from '../src/worker.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -699,6 +700,203 @@ test('CF Workers 深度回归：保存即异步测活切换、公平轮巡不饿
       .first();
     assert.equal(expiredAttempt, null, 'Cron 应自动清理已解封的过期防爆破记录');
   } finally {
+    db.close();
+  }
+});
+
+test('CF Workers 按来源分流：直接/非推特来源跳兜底地址且 0 写库不计点击，推特多途径访问正常跳主目标并计点击，且支持旧库自动迁移', async () => {
+  // 1. 单元测试 isFromTwitterTraffic 各途径识别边界
+  const realSafariUa =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1';
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'https://t.co/abc1234'), true);
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'https://x.com/user/status/123'), true);
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'https://mobile.x.com/home'), true);
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'https://twitter.com/user'), true);
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'https://mobile.twitter.com/user'), true);
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'android-app://com.twitter.android/'), true);
+  assert.equal(isFromTwitterTraffic('Mozilla/5.0 (iPhone) Twitter for iPhone', ''), true);
+  assert.equal(isFromTwitterTraffic('TwitterAndroid/10.20', ''), true);
+
+  // 非推特或伪造后缀与爬虫均不可误判
+  assert.equal(isFromTwitterTraffic(realSafariUa, ''), false);
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'https://www.google.com/'), false);
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'https://notx.com/'), false);
+  assert.equal(isFromTwitterTraffic(realSafariUa, 'https://faket.co/abc'), false);
+  assert.equal(isFromTwitterTraffic('Twitterbot/1.0', 'https://t.co/abc'), false);
+
+  // 2. 模拟线上旧版 D1 数据库（不含 non_twitter_url 列），验证 ensureBootstrap 自动平滑加列
+  const oldSchemaSql = SCHEMA_SQL.replace(/\s*non_twitter_url TEXT NOT NULL DEFAULT '',/, '');
+  const sqliteOld = new DatabaseSync(':memory:');
+  sqliteOld.exec(oldSchemaSql);
+  const db = createMockD1();
+  // 借用旧表验证独立 mock 适配器
+  const oldMetrics = { totalWrites: 0 };
+  const makeOldStmt = (sql, boundParams = []) => ({
+    sql,
+    params: boundParams,
+    bind(...args) {
+      return makeOldStmt(sql, args);
+    },
+    async first() {
+      const row = sqliteOld.prepare(sql).get(...boundParams);
+      return row === undefined ? null : row;
+    },
+    async all() {
+      const results = sqliteOld.prepare(sql).all(...boundParams);
+      return { success: true, results, meta: { changes: 0 } };
+    },
+    async run() {
+      const upper = sql.trim().toUpperCase();
+      if (upper.startsWith('INSERT') || upper.startsWith('UPDATE') || upper.startsWith('DELETE')) {
+        oldMetrics.totalWrites += 1;
+      }
+      const info = sqliteOld.prepare(sql).run(...boundParams);
+      return {
+        success: true,
+        results: [],
+        meta: { changes: Number(info.changes) || 0, last_row_id: Number(info.lastInsertRowid) || 0 },
+      };
+    },
+  });
+  const oldDb = {
+    prepare: (sql) => makeOldStmt(sql, []),
+    async batch(stmts) {
+      sqliteOld.exec('BEGIN');
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        sqliteOld.exec('COMMIT');
+        return out;
+      } catch (err) {
+        sqliteOld.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  };
+
+  const worker = createWorkerHandler({ pbkdf2Iterations: 1000 });
+  const env = { DB: oldDb, ADMIN_PASSWORD: 'StrongCfPassword#2026!', ADMIN_PATH: '/admin' };
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+    'CF-Connecting-IP': '203.0.113.40',
+  };
+
+  try {
+    const login = await callWorker(worker, env, 'https://go.example.com/admin/api/login', {
+      method: 'POST',
+      headers: baseHeaders,
+      body: JSON.stringify({ password: 'StrongCfPassword#2026!' }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...baseHeaders, Cookie: cookie };
+
+    // 校验非法协议与防自环
+    const badSplit = await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        domain: '*',
+        slug: 'offer',
+        url: 'https://real-offer.example.org/landing',
+        non_twitter_url: 'javascript:alert(1)',
+      }),
+    });
+    assert.equal(badSplit.status, 400);
+
+    // 创建按条配置了非推特来源兜底地址（速卖通）且同时带 Twitterbot 卡片地址与 301 的规则
+    const createRes = await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        domain: '*',
+        slug: 'offer',
+        url: 'https://real-offer.example.org/landing',
+        status_code: 301,
+        twitter_bot_url: 'https://card.example.net/preview',
+        non_twitter_url: 'www.aliexpress.com/item/123.html',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()).link;
+    assert.equal(created.non_twitter_url, 'https://www.aliexpress.com/item/123.html');
+
+    // A. 直接打开（无 Referer）与其他网站来源 -> 302 跳速卖通，且 0 写库、0 点击
+    const writesBeforeDirect = oldMetrics.totalWrites;
+    const directHit = await callWorker(worker, env, 'https://go.example.com/offer?k=1', {
+      headers: { 'User-Agent': realSafariUa, 'CF-Connecting-IP': '198.51.100.11' },
+    });
+    assert.equal(directHit.status, 302);
+    assert.equal(directHit.headers.get('location'), 'https://www.aliexpress.com/item/123.html?k=1');
+    assert.match(directHit.headers.get('vary') || '', /Referer/i);
+
+    const googleHit = await callWorker(worker, env, 'https://go.example.com/offer', {
+      headers: {
+        'User-Agent': realSafariUa,
+        Referer: 'https://www.google.com/',
+        'CF-Connecting-IP': '198.51.100.12',
+      },
+    });
+    assert.equal(googleHit.status, 302);
+    assert.equal(googleHit.headers.get('location'), 'https://www.aliexpress.com/item/123.html');
+
+    // B. Twitterbot 抓取卡片 -> 优先走 twitter_bot_url，且 0 写库、0 点击
+    const botHit = await callWorker(worker, env, 'https://go.example.com/offer', {
+      headers: { 'User-Agent': 'Twitterbot/1.0', 'CF-Connecting-IP': '199.16.156.11' },
+    });
+    assert.equal(botHit.status, 302);
+    assert.equal(botHit.headers.get('location'), 'https://card.example.net/preview');
+    assert.equal(oldMetrics.totalWrites, writesBeforeDirect, '直接打开、非推特来源与爬虫访问均不得写入 D1');
+
+    // C. 从推特帖子点击（t.co / x.com / Android App）-> 强制 302 防串缓存跳转至真实目标，且正确计独立 IP 点击
+    const fromTco = await callWorker(worker, env, 'https://go.example.com/offer?src=tw', {
+      headers: {
+        'User-Agent': realSafariUa,
+        Referer: 'https://t.co/xyz9876',
+        'CF-Connecting-IP': '198.51.100.21',
+      },
+    });
+    assert.equal(fromTco.status, 302, '开启来源分流时即使规则为 301 也应强制 302 防缓存污染');
+    assert.equal(fromTco.headers.get('location'), 'https://real-offer.example.org/landing?src=tw');
+    assert.match(fromTco.headers.get('vary') || '', /Referer/i);
+
+    const fromAndroidApp = await callWorker(worker, env, 'https://go.example.com/offer', {
+      headers: {
+        'User-Agent': realSafariUa,
+        Referer: 'android-app://com.twitter.android/',
+        'CF-Connecting-IP': '198.51.100.22',
+      },
+    });
+    assert.equal(fromAndroidApp.status, 302);
+    assert.equal(fromAndroidApp.headers.get('location'), 'https://real-offer.example.org/landing');
+
+    const linksJson = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.40' },
+      })
+    ).json();
+    const offerRow = linksJson.links.find((l) => l.slug === 'offer');
+    assert.equal(offerRow.clicks, 2, '仅统计来自 X / Twitter 的 2 次有效独立 IP 访问，直接访问与非推特来源不计入');
+
+    // D. 编辑清空 non_twitter_url 后，直接打开恢复跳转到主目标地址
+    await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({
+        old_slug: 'offer',
+        slug: 'offer',
+        url: 'https://real-offer.example.org/landing',
+        non_twitter_url: '',
+      }),
+    });
+    const directAfterClear = await callWorker(worker, env, 'https://go.example.com/offer', {
+      headers: { 'User-Agent': realSafariUa, 'CF-Connecting-IP': '198.51.100.23' },
+    });
+    assert.equal(directAfterClear.status, 302);
+    assert.equal(directAfterClear.headers.get('location'), 'https://real-offer.example.org/landing');
+  } finally {
+    sqliteOld.close();
     db.close();
   }
 });

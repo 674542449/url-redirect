@@ -359,6 +359,44 @@ function isTwitterBot(ua) {
   return /Twitterbot/i.test(String(ua));
 }
 
+export function isFromTwitterTraffic(ua, referer) {
+  const cleanUa = String(ua || '').trim();
+  if (isTwitterBot(cleanUa)) return false;
+
+  const cleanRef = String(referer || '').trim();
+  if (cleanRef) {
+    if (/^android-app:\/\/com\.twitter\.android(?:\/|$)/i.test(cleanRef)) {
+      return true;
+    }
+    try {
+      const refUrl = new URL(cleanRef);
+      if (refUrl.protocol === 'https:' || refUrl.protocol === 'http:') {
+        const host = refUrl.hostname.toLowerCase();
+        if (
+          host === 't.co' ||
+          host === 'x.com' ||
+          host.endsWith('.x.com') ||
+          host === 'twitter.com' ||
+          host.endsWith('.twitter.com')
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // 忽略格式异常的 Referer
+    }
+  }
+
+  if (
+    cleanUa &&
+    /(?:TwitterAndroid|Twitter for iPhone|Twitter for iPad|TwitterIpad|\bTwitter\/\d)/i.test(cleanUa)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 const KNOWN_BOT_UA_RE =
   /(?:googlebot|adsbot-google|mediapartners-google|google-inspectiontool|storebot-google|bingbot|bingpreview|msnbot|adidxbot|baiduspider|sogou|360spider|yisouspider|bytespider|petalbot|shenmaspider|yandexbot|duckduckbot|applebot|slurp|naverbot|yeti\/|seznambot|twitterbot|facebookexternalhit|facebot|meta-externalagent|meta-externalfetcher|telegrambot|discordbot|slackbot|slack-imgproxy|linkedinbot|pinterestbot|line-poker|redditbot|skypeuripreview|kakaotalk-scrap|dingtalkbot|larkurlpreview|quora link preview|vkshare|embedly|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|anthropic-ai|perplexitybot|ccbot|amazonbot|cohere-ai|ahrefsbot|semrushbot|mj12bot|dotbot|blexbot|dataforseobot|screaming frog|archive\.org_bot|ia_archiver|uptimerobot|pingdom|statuscake|better uptime|site24x7|datadog|newrelicpinger|gtmetrix|headlesschrome|phantomjs|playwright|puppeteer|lighthouse|curl\/|wget\/|httpie\/|postmanruntime\/|insomnia\/|go-http-client|python-requests|python-urllib|aiohttp|httpx\/|urllib3|libwww-perl|scrapy|axios\/|node-fetch|undici|apache-httpclient|^whatsapp\/|\b(?:bot|spider|crawler|scraper|archiver)\b)/i;
 
@@ -595,6 +633,17 @@ export function createWorkerHandler(testOptions = {}) {
     const key = cfg.primaryDomainsList.join(',') + '|' + String(cfg.reset2faFlag);
     if (bootstrappedFor === key) return;
 
+    // 幂等兼容已有 D1 数据库，自动补齐新增列
+    const linkCols = await db.prepare('PRAGMA table_info(links)').all();
+    const colNames = new Set((linkCols.results || []).map((c) => String(c.name || '').toLowerCase()));
+    if (colNames.size > 0 && !colNames.has('non_twitter_url')) {
+      try {
+        await db.prepare("ALTER TABLE links ADD COLUMN non_twitter_url TEXT NOT NULL DEFAULT ''").run();
+      } catch (err) {
+        if (!/duplicate column/i.test(String(err && err.message))) throw err;
+      }
+    }
+
     if (cfg.primaryDomainsList.length > 0) {
       const now = new Date().toISOString();
       for (const d of cfg.primaryDomainsList) {
@@ -713,6 +762,7 @@ export function createWorkerHandler(testOptions = {}) {
       smart_route: row.smart_route === undefined || row.smart_route === null ? 1 : (Number(row.smart_route) === 0 ? 0 : 1),
       wechat_tip: Number(row.wechat_tip) === 1 ? 1 : 0,
       twitter_bot_url: row.twitter_bot_url ? String(row.twitter_bot_url) : '',
+      non_twitter_url: row.non_twitter_url ? String(row.non_twitter_url) : '',
       created_at: String(row.created_at || ''),
       updated_at: String(row.updated_at || ''),
       last_accessed_at: row.last_accessed_at ? String(row.last_accessed_at) : null,
@@ -903,13 +953,14 @@ export function createWorkerHandler(testOptions = {}) {
     return { ok: true, activeUrl: preferred.url, targets };
   }
 
-  async function parseAndValidateOptionalBotUrl(
+  async function parseAndValidateOptionalRedirectUrl(
     db,
     rawUrl,
     reqCtx,
     slug,
     linkDomain = '*',
-    preloadedDomains = null
+    preloadedDomains = null,
+    fieldLabel = 'X / Twitter 爬虫专用地址'
   ) {
     if (rawUrl === undefined || rawUrl === null) return { ok: true, url: '' };
     const cleaned = stripInvisibleChars(String(rawUrl));
@@ -925,7 +976,7 @@ export function createWorkerHandler(testOptions = {}) {
     if (!hasScheme && candidate.includes('.')) candidate = 'https://' + candidate;
 
     const check = await validateTargetUrl(db, candidate, reqCtx, slug, linkDomain, preloadedDomains);
-    if (!check.ok) return { ok: false, error: `X / Twitter 爬虫专用地址：${check.error}` };
+    if (!check.ok) return { ok: false, error: `${fieldLabel}：${check.error}` };
     return { ok: true, url: check.url };
   }
 
@@ -1084,7 +1135,7 @@ export function createWorkerHandler(testOptions = {}) {
     if (targetSlug) {
       const one = await db
         .prepare(
-          'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+          'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
         )
         .bind(targetDomain || '*', targetSlug)
         .first();
@@ -1092,7 +1143,7 @@ export function createWorkerHandler(testOptions = {}) {
     } else {
       const all = await db
         .prepare(
-          'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
+          'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
         )
         .all();
       rows = all.results || [];
@@ -1444,7 +1495,7 @@ export function createWorkerHandler(testOptions = {}) {
         const [linksRes, domains, failedRow, sessRow, lastPatrolRow, patrolIntervalSec] = await Promise.all([
           db
             .prepare(
-              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC'
+              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC'
             )
             .all(),
           listNormalizedDomains(db),
@@ -1877,14 +1928,27 @@ export function createWorkerHandler(testOptions = {}) {
         );
         if (!targetsCheck.ok) return jsonResponse({ error: targetsCheck.error }, 400);
 
-        const botUrlCheck = await parseAndValidateOptionalBotUrl(
+        const botUrlCheck = await parseAndValidateOptionalRedirectUrl(
           db,
           body.twitter_bot_url,
           reqCtx,
           slugCheck.slug,
-          domainCheck.domain
+          domainCheck.domain,
+          null,
+          'X / Twitter 爬虫专用地址'
         );
         if (!botUrlCheck.ok) return jsonResponse({ error: botUrlCheck.error }, 400);
+
+        const nonTwitterUrlCheck = await parseAndValidateOptionalRedirectUrl(
+          db,
+          body.non_twitter_url,
+          reqCtx,
+          slugCheck.slug,
+          domainCheck.domain,
+          null,
+          '非 X / Twitter 来源跳转地址'
+        );
+        if (!nonTwitterUrlCheck.ok) return jsonResponse({ error: nonTwitterUrlCheck.error }, 400);
 
         const existing = await db
           .prepare('SELECT slug FROM links WHERE domain = ? AND slug = ?')
@@ -1908,8 +1972,8 @@ export function createWorkerHandler(testOptions = {}) {
 
         await db
           .prepare(
-            `INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
-             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+            `INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
           )
           .bind(
             domainCheck.domain,
@@ -1923,6 +1987,7 @@ export function createWorkerHandler(testOptions = {}) {
             smartRoute,
             wechatTip,
             botUrlCheck.url,
+            nonTwitterUrlCheck.url,
             now,
             now
           )
@@ -1931,7 +1996,7 @@ export function createWorkerHandler(testOptions = {}) {
         const created = normalizeRow(
           await db
             .prepare(
-              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
             )
             .bind(domainCheck.domain, slugCheck.slug)
             .first()
@@ -1941,7 +2006,8 @@ export function createWorkerHandler(testOptions = {}) {
           'LINK_CREATE',
           formatAuditRouteTarget(created.domain, created.slug),
           `目标: ${created.url} (共 ${created.targets.length} 个候选链接, ${created.status_code})` +
-            (created.twitter_bot_url ? ` | X爬虫302: ${created.twitter_bot_url}` : ''),
+            (created.twitter_bot_url ? ` | X爬虫302: ${created.twitter_bot_url}` : '') +
+            (created.non_twitter_url ? ` | 非推特分流: ${created.non_twitter_url}` : ''),
           reqCtx
         );
 
@@ -1969,7 +2035,7 @@ export function createWorkerHandler(testOptions = {}) {
         const existing = normalizeRow(
           await db
             .prepare(
-              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
             )
             .bind(oldDomainCheck.domain, lookupOldSlug)
             .first()
@@ -2006,14 +2072,29 @@ export function createWorkerHandler(testOptions = {}) {
         if (!targetsCheck.ok) return jsonResponse({ error: targetsCheck.error }, 400);
 
         const nextBotRaw = body.twitter_bot_url === undefined ? existing.twitter_bot_url : body.twitter_bot_url;
-        const botUrlCheck = await parseAndValidateOptionalBotUrl(
+        const botUrlCheck = await parseAndValidateOptionalRedirectUrl(
           db,
           nextBotRaw,
           reqCtx,
           newCheck.slug,
-          newDomainCheck.domain
+          newDomainCheck.domain,
+          null,
+          'X / Twitter 爬虫专用地址'
         );
         if (!botUrlCheck.ok) return jsonResponse({ error: botUrlCheck.error }, 400);
+
+        const nextNonTwitterRaw =
+          body.non_twitter_url === undefined ? existing.non_twitter_url : body.non_twitter_url;
+        const nonTwitterUrlCheck = await parseAndValidateOptionalRedirectUrl(
+          db,
+          nextNonTwitterRaw,
+          reqCtx,
+          newCheck.slug,
+          newDomainCheck.domain,
+          null,
+          '非 X / Twitter 来源跳转地址'
+        );
+        if (!nonTwitterUrlCheck.ok) return jsonResponse({ error: nonTwitterUrlCheck.error }, 400);
 
         const now = new Date().toISOString();
         const resetClicks = Boolean(body.reset_clicks);
@@ -2050,8 +2131,8 @@ export function createWorkerHandler(testOptions = {}) {
           const batchStmts = [
             db
               .prepare(
-                `INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                `INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
               )
               .bind(
                 newDomainCheck.domain,
@@ -2066,6 +2147,7 @@ export function createWorkerHandler(testOptions = {}) {
                 nextSmartRoute,
                 nextWechatTip,
                 botUrlCheck.url,
+                nonTwitterUrlCheck.url,
                 existing.created_at,
                 now,
                 nextLastAccessed
@@ -2091,7 +2173,7 @@ export function createWorkerHandler(testOptions = {}) {
             db
               .prepare(
                 `UPDATE links
-                 SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, smart_route = ?, wechat_tip = ?, twitter_bot_url = ?, updated_at = ?, last_accessed_at = ?
+                 SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, smart_route = ?, wechat_tip = ?, twitter_bot_url = ?, non_twitter_url = ?, updated_at = ?, last_accessed_at = ?
                  WHERE domain = ? AND slug = ?`
               )
               .bind(
@@ -2105,6 +2187,7 @@ export function createWorkerHandler(testOptions = {}) {
                 nextSmartRoute,
                 nextWechatTip,
                 botUrlCheck.url,
+                nonTwitterUrlCheck.url,
                 now,
                 nextLastAccessed,
                 newDomainCheck.domain,
@@ -2122,7 +2205,7 @@ export function createWorkerHandler(testOptions = {}) {
         const updated = normalizeRow(
           await db
             .prepare(
-              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
             )
             .bind(newDomainCheck.domain, newCheck.slug)
             .first()
@@ -2133,6 +2216,9 @@ export function createWorkerHandler(testOptions = {}) {
         if (existing.url !== updated.url) diffParts.push(`当前地址: ${existing.url} -> ${updated.url}`);
         if (existing.twitter_bot_url !== updated.twitter_bot_url) {
           diffParts.push(`X爬虫302: ${existing.twitter_bot_url || '无'} -> ${updated.twitter_bot_url || '无'}`);
+        }
+        if (existing.non_twitter_url !== updated.non_twitter_url) {
+          diffParts.push(`非推特分流: ${existing.non_twitter_url || '无'} -> ${updated.non_twitter_url || '无'}`);
         }
         if (resetClicks) diffParts.push('清零点击统计');
         await writeAudit(
@@ -2161,7 +2247,7 @@ export function createWorkerHandler(testOptions = {}) {
         const existing = normalizeRow(
           await db
             .prepare(
-              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
             )
             .bind(dc.domain, sc.slug)
             .first()
@@ -2195,7 +2281,7 @@ export function createWorkerHandler(testOptions = {}) {
         const existing = normalizeRow(
           await db
             .prepare(
-              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+              'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
             )
             .bind(dc.domain, sc.slug)
             .first()
@@ -2266,8 +2352,8 @@ export function createWorkerHandler(testOptions = {}) {
         let skipped = 0;
         const now = new Date().toISOString();
         const pendingStmts = [];
-        const upsertSql = `INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        const upsertSql = `INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(domain, slug) DO UPDATE SET
                  url = excluded.url,
                  targets_json = excluded.targets_json,
@@ -2278,6 +2364,7 @@ export function createWorkerHandler(testOptions = {}) {
                  smart_route = excluded.smart_route,
                  wechat_tip = excluded.wechat_tip,
                  twitter_bot_url = excluded.twitter_bot_url,
+                 non_twitter_url = excluded.non_twitter_url,
                  updated_at = excluded.updated_at
                WHERE links.locked = 0`;
 
@@ -2301,8 +2388,29 @@ export function createWorkerHandler(testOptions = {}) {
             skipped += 1;
             continue;
           }
-          const bc = await parseAndValidateOptionalBotUrl(db, raw.twitter_bot_url, reqCtx, sc.slug, dc.domain, validDomains);
+          const bc = await parseAndValidateOptionalRedirectUrl(
+            db,
+            raw.twitter_bot_url,
+            reqCtx,
+            sc.slug,
+            dc.domain,
+            validDomains,
+            'X / Twitter 爬虫专用地址'
+          );
           if (!bc.ok) {
+            skipped += 1;
+            continue;
+          }
+          const ntc = await parseAndValidateOptionalRedirectUrl(
+            db,
+            raw.non_twitter_url,
+            reqCtx,
+            sc.slug,
+            dc.domain,
+            validDomains,
+            '非 X / Twitter 来源跳转地址'
+          );
+          if (!ntc.ok) {
             skipped += 1;
             continue;
           }
@@ -2331,6 +2439,7 @@ export function createWorkerHandler(testOptions = {}) {
                 raw.smart_route === 0 || raw.smart_route === false ? 0 : 1,
                 raw.wechat_tip ? 1 : 0,
                 bc.url,
+                ntc.url,
                 createdAt,
                 now,
                 lastAccessedAt
@@ -2455,7 +2564,7 @@ export function createWorkerHandler(testOptions = {}) {
       let link = normalizeRow(
         await db
           .prepare(
-            'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+            'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
           )
           .bind(reqDomain, slug)
           .first()
@@ -2464,7 +2573,7 @@ export function createWorkerHandler(testOptions = {}) {
         link = normalizeRow(
           await db
             .prepare(
-              "SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = '*' AND slug = ?"
+              "SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = '*' AND slug = ?"
             )
             .bind(slug)
             .first()
@@ -2489,9 +2598,34 @@ export function createWorkerHandler(testOptions = {}) {
           headers: {
             Location: safeBotLocation,
             'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+            Vary: 'Referer, User-Agent',
             'Referrer-Policy': 'no-referrer',
           },
         });
+      }
+
+      // 0.5 按来源分流：若配置了非 X / Twitter 来源跳转地址，直接打开或非推特来源访问时 302 分流且不计入点击数（0 写库）
+      if (link.non_twitter_url) {
+        const refererHeader = request.headers.get('referer') || '';
+        if (!isFromTwitterTraffic(userAgent, refererHeader)) {
+          const fallbackTarget = mergeIncomingQuery(link.non_twitter_url, url.searchParams);
+          let safeFallbackLocation = fallbackTarget;
+          try {
+            safeFallbackLocation = new URL(fallbackTarget).toString();
+          } catch {
+            safeFallbackLocation = encodeURI(fallbackTarget);
+          }
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: safeFallbackLocation,
+              'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+              Vary: 'Referer, User-Agent',
+              'X-Robots-Tag': 'noindex',
+              'Referrer-Policy': 'no-referrer',
+            },
+          });
+        }
       }
 
       const scheduleClick = () => {
@@ -2536,21 +2670,30 @@ export function createWorkerHandler(testOptions = {}) {
         safeLocation = encodeURI(mergedUrl);
       }
 
-      const statusCode = link.status_code === 301 ? 301 : 302;
+      // 启用了来源分流时强制 302 + no-store + Vary，防止同一浏览器在直接访问与推特访问间串缓存
+      const hasSourceSplit = Boolean(link.non_twitter_url);
+      const statusCode = !hasSourceSplit && link.status_code === 301 ? 301 : 302;
       const cacheControl =
         statusCode === 302
           ? 'no-store, no-cache, must-revalidate, max-age=0'
           : 'private, max-age=0, must-revalidate';
 
+      const redirectHeaders = {
+        Location: safeLocation,
+        'Cache-Control': cacheControl,
+        'X-Robots-Tag': 'noindex',
+        'Referrer-Policy': 'no-referrer',
+      };
+      if (hasSourceSplit) {
+        redirectHeaders.Vary = 'Referer, User-Agent';
+      } else if (link.twitter_bot_url) {
+        redirectHeaders.Vary = 'User-Agent';
+      }
+
       scheduleClick();
       return new Response(null, {
         status: statusCode,
-        headers: {
-          Location: safeLocation,
-          'Cache-Control': cacheControl,
-          'X-Robots-Tag': 'noindex',
-          'Referrer-Policy': 'no-referrer',
-        },
+        headers: redirectHeaders,
       });
     } catch (err) {
       console.error('Unhandled Worker Error:', err);

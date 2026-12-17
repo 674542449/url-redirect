@@ -897,3 +897,62 @@ test('X / Twitter 爬虫专用 302 分流：Twitterbot 独享 302 指定卡片�
     await srv.close();
   }
 });
+
+test('按访问来源分流（Docker 版）：直接/非推特来源跳兜底地址且不计点击，推特来源正常跳转主目标并计点击', async () => {
+  const srv = await startTestServer({ primaryDomains: 'x.example.com' });
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+  };
+  const realUa =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1';
+
+  try {
+    const login = await fetch(`${srv.baseUrl}/admin/api/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...headers, Cookie: cookie };
+
+    const createRes = await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({
+        slug: 'split',
+        url: 'https://target.example.org/real',
+        non_twitter_url: 'https://www.aliexpress.com/',
+        status_code: 301,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    // 直接打开（无 Referer）-> 302 跳速卖通，且不计点击
+    const direct = await fetch(`${srv.baseUrl}/split`, {
+      redirect: 'manual',
+      headers: { 'User-Agent': realUa, 'X-Real-IP': '203.0.113.61' },
+    });
+    assert.equal(direct.status, 302);
+    assert.equal(direct.headers.get('location'), 'https://www.aliexpress.com/');
+
+    // 从推特 t.co 点击 -> 强制 302 跳真实目标，并计 1 次点击
+    const fromTw = await fetch(`${srv.baseUrl}/split`, {
+      redirect: 'manual',
+      headers: {
+        'User-Agent': realUa,
+        Referer: 'https://t.co/demo123',
+        'X-Real-IP': '203.0.113.62',
+      },
+    });
+    assert.equal(fromTw.status, 302);
+    assert.equal(fromTw.headers.get('location'), 'https://target.example.org/real');
+
+    const list = await (
+      await fetch(`${srv.baseUrl}/admin/api/links`, { headers: { Cookie: cookie } })
+    ).json();
+    assert.equal(list.links.find((l) => l.slug === 'split').clicks, 1);
+  } finally {
+    await srv.close();
+  }
+});

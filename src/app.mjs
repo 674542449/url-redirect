@@ -532,6 +532,7 @@ export function createApp(options = {}) {
       smart_route INTEGER NOT NULL DEFAULT 1,
       wechat_tip INTEGER NOT NULL DEFAULT 0,
       twitter_bot_url TEXT NOT NULL DEFAULT '',
+      non_twitter_url TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_accessed_at TEXT,
@@ -591,6 +592,9 @@ export function createApp(options = {}) {
   if (!linkColumns.some((col) => col.name === 'twitter_bot_url')) {
     db.exec("ALTER TABLE links ADD COLUMN twitter_bot_url TEXT NOT NULL DEFAULT '';");
   }
+  if (!linkColumns.some((col) => col.name === 'non_twitter_url')) {
+    db.exec("ALTER TABLE links ADD COLUMN non_twitter_url TEXT NOT NULL DEFAULT '';");
+  }
   if (!linkColumns.some((col) => col.name === 'domain')) {
     db.exec('BEGIN');
     try {
@@ -608,6 +612,7 @@ export function createApp(options = {}) {
           smart_route INTEGER NOT NULL DEFAULT 1,
           wechat_tip INTEGER NOT NULL DEFAULT 0,
           twitter_bot_url TEXT NOT NULL DEFAULT '',
+          non_twitter_url TEXT NOT NULL DEFAULT '',
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           last_accessed_at TEXT,
@@ -615,11 +620,11 @@ export function createApp(options = {}) {
         );
         INSERT INTO links_v2 (
           domain, slug, url, targets_json, status_code, clicks, note,
-          enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at
+          enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at
         )
         SELECT
           '*', slug, url, targets_json, status_code, clicks, note,
-          enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at
+          enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at
         FROM links;
         DROP TABLE links;
         ALTER TABLE links_v2 RENAME TO links;
@@ -665,7 +670,7 @@ export function createApp(options = {}) {
 
   const stmts = {
     getByKey: db.prepare(
-      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE domain = ? AND slug = ?'
     ),
     recordClick: db.prepare(
       'UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE domain = ? AND slug = ?'
@@ -681,20 +686,20 @@ export function createApp(options = {}) {
       'UPDATE OR IGNORE link_click_ips SET domain = ?, slug = ? WHERE domain = ? AND slug = ?'
     ),
     listAll: db.prepare(
-      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
     ),
     listEnabled: db.prepare(
-      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
+      'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links WHERE enabled = 1'
     ),
     countLinksByDomain: db.prepare('SELECT COUNT(*) AS cnt FROM links WHERE domain = ?'),
     groupLinkCountsByDomain: db.prepare("SELECT domain, COUNT(*) AS cnt FROM links WHERE domain != '*' GROUP BY domain"),
     insert: db.prepare(`
-      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     updateSameKey: db.prepare(`
       UPDATE links
-      SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, smart_route = ?, wechat_tip = ?, twitter_bot_url = ?, updated_at = ?, last_accessed_at = ?
+      SET url = ?, targets_json = ?, status_code = ?, clicks = ?, note = ?, enabled = ?, locked = ?, smart_route = ?, wechat_tip = ?, twitter_bot_url = ?, non_twitter_url = ?, updated_at = ?, last_accessed_at = ?
       WHERE domain = ? AND slug = ?
     `),
     // 乐观锁回写探测状态：仅当 updated_at 未变时才更新，绝不覆盖管理员在探测期间做出的手工修改
@@ -707,8 +712,8 @@ export function createApp(options = {}) {
     toggleLocked: db.prepare('UPDATE links SET locked = ?, updated_at = ? WHERE domain = ? AND slug = ?'),
     remove: db.prepare('DELETE FROM links WHERE domain = ? AND slug = ?'),
     upsertImport: db.prepare(`
-      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, created_at, updated_at, last_accessed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO links (domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(domain, slug) DO UPDATE SET
         url = excluded.url,
         targets_json = excluded.targets_json,
@@ -719,6 +724,7 @@ export function createApp(options = {}) {
         smart_route = excluded.smart_route,
         wechat_tip = excluded.wechat_tip,
         twitter_bot_url = excluded.twitter_bot_url,
+        non_twitter_url = excluded.non_twitter_url,
         updated_at = excluded.updated_at
       WHERE links.locked = 0
     `),
@@ -893,6 +899,7 @@ export function createApp(options = {}) {
       smart_route: row.smart_route === undefined || row.smart_route === null ? 1 : (Number(row.smart_route) === 0 ? 0 : 1),
       wechat_tip: Number(row.wechat_tip) === 1 ? 1 : 0,
       twitter_bot_url: row.twitter_bot_url ? String(row.twitter_bot_url) : '',
+      non_twitter_url: row.non_twitter_url ? String(row.non_twitter_url) : '',
       created_at: String(row.created_at || ''),
       updated_at: String(row.updated_at || ''),
       last_accessed_at: row.last_accessed_at ? String(row.last_accessed_at) : null,
@@ -1437,7 +1444,13 @@ export function createApp(options = {}) {
     };
   }
 
-  function parseAndValidateOptionalBotUrl(rawUrl, ctx, slug, linkDomain = '*') {
+  function parseAndValidateOptionalRedirectUrl(
+    rawUrl,
+    ctx,
+    slug,
+    linkDomain = '*',
+    fieldLabel = 'X / Twitter 爬虫专用地址'
+  ) {
     if (rawUrl === undefined || rawUrl === null) {
       return { ok: true, url: '' };
     }
@@ -1458,7 +1471,7 @@ export function createApp(options = {}) {
     }
     const check = validateTargetUrl(candidate, ctx, slug, linkDomain);
     if (!check.ok) {
-      return { ok: false, error: `X / Twitter 爬虫专用地址：${check.error}` };
+      return { ok: false, error: `${fieldLabel}：${check.error}` };
     }
     return { ok: true, url: check.url };
   }
@@ -2090,13 +2103,23 @@ export function createApp(options = {}) {
         const targetsCheck = parseAndValidateCandidateTargets(body, ctx, slugCheck.slug, [], domainCheck.domain);
         if (!targetsCheck.ok) return sendJson(res, 400, { error: targetsCheck.error });
 
-        const botUrlCheck = parseAndValidateOptionalBotUrl(
+        const botUrlCheck = parseAndValidateOptionalRedirectUrl(
           body.twitter_bot_url,
           ctx,
           slugCheck.slug,
-          domainCheck.domain
+          domainCheck.domain,
+          'X / Twitter 爬虫专用地址'
         );
         if (!botUrlCheck.ok) return sendJson(res, 400, { error: botUrlCheck.error });
+
+        const nonTwitterUrlCheck = parseAndValidateOptionalRedirectUrl(
+          body.non_twitter_url,
+          ctx,
+          slugCheck.slug,
+          domainCheck.domain,
+          '非 X / Twitter 来源跳转地址'
+        );
+        if (!nonTwitterUrlCheck.ok) return sendJson(res, 400, { error: nonTwitterUrlCheck.error });
 
         const existing = normalizeRow(stmts.getByKey.get(domainCheck.domain, slugCheck.slug));
         if (existing) {
@@ -2128,6 +2151,7 @@ export function createApp(options = {}) {
           smartRoute,
           wechatTip,
           botUrlCheck.url,
+          nonTwitterUrlCheck.url,
           now,
           now,
           null
@@ -2138,7 +2162,8 @@ export function createApp(options = {}) {
           'LINK_CREATE',
           formatAuditRouteTarget(created.domain, created.slug),
           `目标: ${created.url} (共 ${created.targets.length} 个候选链接, ${created.status_code})` +
-            (created.twitter_bot_url ? ` | X爬虫302: ${created.twitter_bot_url}` : ''),
+            (created.twitter_bot_url ? ` | X爬虫302: ${created.twitter_bot_url}` : '') +
+            (created.non_twitter_url ? ` | 非推特分流: ${created.non_twitter_url}` : ''),
           ctx
         );
 
@@ -2196,13 +2221,25 @@ export function createApp(options = {}) {
 
         const nextTwitterBotRaw =
           body.twitter_bot_url === undefined ? existing.twitter_bot_url : body.twitter_bot_url;
-        const botUrlCheck = parseAndValidateOptionalBotUrl(
+        const botUrlCheck = parseAndValidateOptionalRedirectUrl(
           nextTwitterBotRaw,
           ctx,
           newCheck.slug,
-          newDomainCheck.domain
+          newDomainCheck.domain,
+          'X / Twitter 爬虫专用地址'
         );
         if (!botUrlCheck.ok) return sendJson(res, 400, { error: botUrlCheck.error });
+
+        const nextNonTwitterRaw =
+          body.non_twitter_url === undefined ? existing.non_twitter_url : body.non_twitter_url;
+        const nonTwitterUrlCheck = parseAndValidateOptionalRedirectUrl(
+          nextNonTwitterRaw,
+          ctx,
+          newCheck.slug,
+          newDomainCheck.domain,
+          '非 X / Twitter 来源跳转地址'
+        );
+        if (!nonTwitterUrlCheck.ok) return sendJson(res, 400, { error: nonTwitterUrlCheck.error });
 
         const now = new Date().toISOString();
         const resetClicks = Boolean(body.reset_clicks);
@@ -2250,6 +2287,7 @@ export function createApp(options = {}) {
               nextSmartRoute,
               nextWechatTip,
               botUrlCheck.url,
+              nonTwitterUrlCheck.url,
               existing.created_at,
               now,
               nextLastAccessed
@@ -2279,6 +2317,7 @@ export function createApp(options = {}) {
             nextSmartRoute,
             nextWechatTip,
             botUrlCheck.url,
+            nonTwitterUrlCheck.url,
             now,
             nextLastAccessed,
             newDomainCheck.domain,
@@ -2296,6 +2335,9 @@ export function createApp(options = {}) {
         if (existing.url !== updated.url) diffParts.push(`当前地址: ${existing.url} -> ${updated.url}`);
         if (existing.twitter_bot_url !== updated.twitter_bot_url) {
           diffParts.push(`X爬虫302: ${existing.twitter_bot_url || '无'} -> ${updated.twitter_bot_url || '无'}`);
+        }
+        if (existing.non_twitter_url !== updated.non_twitter_url) {
+          diffParts.push(`非推特分流: ${existing.non_twitter_url || '无'} -> ${updated.non_twitter_url || '无'}`);
         }
         if (existing.targets.length !== updated.targets.length) {
           diffParts.push(`候选数: ${existing.targets.length} -> ${updated.targets.length}`);
@@ -2436,8 +2478,25 @@ export function createApp(options = {}) {
               skipped += 1;
               continue;
             }
-            const bc = parseAndValidateOptionalBotUrl(raw.twitter_bot_url, ctx, sc.slug, dc.domain);
+            const bc = parseAndValidateOptionalRedirectUrl(
+              raw.twitter_bot_url,
+              ctx,
+              sc.slug,
+              dc.domain,
+              'X / Twitter 爬虫专用地址'
+            );
             if (!bc.ok) {
+              skipped += 1;
+              continue;
+            }
+            const ntc = parseAndValidateOptionalRedirectUrl(
+              raw.non_twitter_url,
+              ctx,
+              sc.slug,
+              dc.domain,
+              '非 X / Twitter 来源跳转地址'
+            );
+            if (!ntc.ok) {
               skipped += 1;
               continue;
             }
@@ -2464,6 +2523,7 @@ export function createApp(options = {}) {
               raw.smart_route === 0 || raw.smart_route === false ? 0 : 1,
               raw.wechat_tip ? 1 : 0,
               bc.url,
+              ntc.url,
               createdAt,
               now,
               lastAccessedAt
@@ -2833,6 +2893,7 @@ export function createApp(options = {}) {
     .tag-dead { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; font-size: 11px; padding: 1px 7px; }
     .tag-domain { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; font-size: 11px; padding: 1px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .tag-xcard { background: #f0f9ff; color: #0369a1; border: 1px solid #bae6fd; font-size: 11px; padding: 1px 7px; }
+    .tag-refsplit { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; font-size: 11px; padding: 1px 7px; }
     .clicks-num { font-weight: 600; font-size: 14px; font-variant-numeric: tabular-nums; }
     .time-sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
 
@@ -3218,6 +3279,12 @@ export function createApp(options = {}) {
           <label class="form-label" for="twitterBotUrlInput">社交爬虫独立重定向地址（X / Twitterbot，选填）</label>
           <input id="twitterBotUrlInput" type="text" class="input" placeholder="https://card.example.com/page（留空则不区分爬虫）" maxlength="2048" />
           <div class="form-hint">仅针对 X / Twitter 爬虫 (Twitterbot) 返回 302 重定向且不计入访问统计；普通访客按主目标地址跳转。</div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="nonTwitterUrlInput">非 X / Twitter 来源跳转地址（选填，用于直接访问分流）</label>
+          <input id="nonTwitterUrlInput" type="text" class="input" placeholder="https://www.aliexpress.com/（留空则不限制访问来源）" maxlength="2048" />
+          <div class="form-hint">配置后，仅来自 X / Twitter（含 t.co、x.com、twitter.com 及客户端）的访问将跳转至上方主目标地址；直接打开或其他来源访问将 302 重定向至此地址且不计入点击统计。</div>
         </div>
 
         <div class="form-group checkbox-row">
@@ -3709,6 +3776,14 @@ export function createApp(options = {}) {
             urlTop.appendChild(xBadge);
           }
 
+          if (item.non_twitter_url) {
+            var refBadge = document.createElement('span');
+            refBadge.className = 'tag tag-refsplit';
+            refBadge.textContent = '来源分流';
+            refBadge.title = '非 X / Twitter 来源（如直接打开）302 跳转至: ' + readableUrl(item.non_twitter_url);
+            urlTop.appendChild(refBadge);
+          }
+
           tdUrl.appendChild(urlTop);
           if (item.note) {
             var noteDiv = document.createElement('div');
@@ -3989,6 +4064,7 @@ export function createApp(options = {}) {
         document.getElementById('statusCodeSelect').value = isEdit ? String(editItem.status_code) : '302';
         document.getElementById('noteInput').value = isEdit ? (editItem.note || '') : '';
         document.getElementById('twitterBotUrlInput').value = isEdit && editItem.twitter_bot_url ? readableUrl(editItem.twitter_bot_url) : '';
+        document.getElementById('nonTwitterUrlInput').value = isEdit && editItem.non_twitter_url ? readableUrl(editItem.non_twitter_url) : '';
         document.getElementById('smartRouteCheckbox').checked = isEdit ? (editItem.smart_route !== 0) : true;
         document.getElementById('wechatTipCheckbox').checked = isEdit ? Boolean(editItem.wechat_tip) : false;
         document.getElementById('lockLinkCheckbox').checked = isEdit ? Boolean(editItem.locked) : false;
@@ -4501,6 +4577,7 @@ export function createApp(options = {}) {
           status_code: Number(document.getElementById('statusCodeSelect').value),
           note: document.getElementById('noteInput').value.trim(),
           twitter_bot_url: document.getElementById('twitterBotUrlInput').value.trim(),
+          non_twitter_url: document.getElementById('nonTwitterUrlInput').value.trim(),
           smart_route: document.getElementById('smartRouteCheckbox').checked,
           wechat_tip: document.getElementById('wechatTipCheckbox').checked,
           locked: document.getElementById('lockLinkCheckbox').checked
@@ -4631,6 +4708,44 @@ export function createApp(options = {}) {
   function isTwitterBot(ua) {
     if (!ua) return false;
     return /Twitterbot/i.test(String(ua));
+  }
+
+  function isFromTwitterTraffic(ua, referer) {
+    const cleanUa = String(ua || '').trim();
+    if (isTwitterBot(cleanUa)) return false;
+
+    const cleanRef = String(referer || '').trim();
+    if (cleanRef) {
+      if (/^android-app:\/\/com\.twitter\.android(?:\/|$)/i.test(cleanRef)) {
+        return true;
+      }
+      try {
+        const refUrl = new URL(cleanRef);
+        if (refUrl.protocol === 'https:' || refUrl.protocol === 'http:') {
+          const host = refUrl.hostname.toLowerCase();
+          if (
+            host === 't.co' ||
+            host === 'x.com' ||
+            host.endsWith('.x.com') ||
+            host === 'twitter.com' ||
+            host.endsWith('.twitter.com')
+          ) {
+            return true;
+          }
+        }
+      } catch {
+        // 忽略格式异常的 Referer
+      }
+    }
+
+    if (
+      cleanUa &&
+      /(?:TwitterAndroid|Twitter for iPhone|Twitter for iPad|TwitterIpad|\bTwitter\/\d)/i.test(cleanUa)
+    ) {
+      return true;
+    }
+
+    return false;
   }
 
   const KNOWN_BOT_UA_RE =
@@ -5039,10 +5154,34 @@ export function createApp(options = {}) {
         res.writeHead(302, {
           Location: safeBotLocation,
           'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+          Vary: 'Referer, User-Agent',
           'Referrer-Policy': 'no-referrer',
         });
         res.end();
         return;
+      }
+
+      // 0.5 按来源分流：若配置了非 X / Twitter 来源跳转地址，直接打开或非推特来源访问时 302 分流且不计入点击数
+      if (link.non_twitter_url) {
+        const refererHeader = String(req.headers.referer || '');
+        if (!isFromTwitterTraffic(ctx.userAgent, refererHeader)) {
+          const fallbackTarget = mergeIncomingQuery(link.non_twitter_url, ctx.parsedUrl.searchParams);
+          let safeFallbackLocation = fallbackTarget;
+          try {
+            safeFallbackLocation = new URL(fallbackTarget).toString();
+          } catch {
+            safeFallbackLocation = encodeURI(fallbackTarget);
+          }
+          res.writeHead(302, {
+            Location: safeFallbackLocation,
+            'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+            Vary: 'Referer, User-Agent',
+            'X-Robots-Tag': 'noindex',
+            'Referrer-Policy': 'no-referrer',
+          });
+          res.end();
+          return;
+        }
       }
 
       // 1. 若开启了微信/QQ 防拦提示，且当前访客处于微信或 QQ 聊天内置浏览器中，展示右上角浏览器打开引导
@@ -5080,18 +5219,26 @@ export function createApp(options = {}) {
         safeLocation = encodeURI(mergedUrl);
       }
 
-      const statusCode = link.status_code === 301 ? 301 : 302;
+      const hasSourceSplit = Boolean(link.non_twitter_url);
+      const statusCode = !hasSourceSplit && link.status_code === 301 ? 301 : 302;
       const cacheControl =
         statusCode === 302
           ? 'no-store, no-cache, must-revalidate, max-age=0'
           : 'private, max-age=0, must-revalidate';
 
-      res.writeHead(statusCode, {
+      const redirectHeaders = {
         Location: safeLocation,
         'Cache-Control': cacheControl,
         'X-Robots-Tag': 'noindex',
         'Referrer-Policy': 'no-referrer',
-      });
+      };
+      if (hasSourceSplit) {
+        redirectHeaders.Vary = 'Referer, User-Agent';
+      } else if (link.twitter_bot_url) {
+        redirectHeaders.Vary = 'User-Agent';
+      }
+
+      res.writeHead(statusCode, redirectHeaders);
       res.end();
 
       if (method === 'GET') {

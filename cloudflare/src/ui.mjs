@@ -643,6 +643,7 @@ export function renderAdminHtmlResponse(adminPath) {
     .tag-dead { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; font-size: 11px; padding: 1px 7px; }
     .tag-domain { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; font-size: 11px; padding: 1px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .tag-xcard { background: #f0f9ff; color: #0369a1; border: 1px solid #bae6fd; font-size: 11px; padding: 1px 7px; }
+    .tag-refsplit { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; font-size: 11px; padding: 1px 7px; }
     .clicks-num { font-weight: 600; font-size: 14px; font-variant-numeric: tabular-nums; }
     .time-sub { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
 
@@ -1029,6 +1030,12 @@ export function renderAdminHtmlResponse(adminPath) {
           <label class="form-label" for="twitterBotUrlInput">社交爬虫独立重定向地址（X / Twitterbot，选填）</label>
           <input id="twitterBotUrlInput" type="text" class="input" placeholder="https://card.example.com/page（留空则不区分爬虫）" maxlength="2048" />
           <div class="form-hint">仅针对 X / Twitter 爬虫 (Twitterbot) 返回 302 重定向且不计入访问统计；普通访客按主目标地址跳转。</div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="nonTwitterUrlInput">非 X / Twitter 来源跳转地址（选填，用于直接访问分流）</label>
+          <input id="nonTwitterUrlInput" type="text" class="input" placeholder="https://www.aliexpress.com/（留空则不限制访问来源）" maxlength="2048" />
+          <div class="form-hint">配置后，仅来自 X / Twitter（含 t.co、x.com、twitter.com 及客户端）的访问将跳转至上方主目标地址；直接打开或其他来源访问将 302 重定向至此地址且不计入点击统计。</div>
         </div>
 
         <div class="form-group checkbox-row">
@@ -1493,6 +1500,14 @@ export function renderAdminHtmlResponse(adminPath) {
             urlTop.appendChild(xBadge);
           }
 
+          if (item.non_twitter_url) {
+            var refBadge = document.createElement('span');
+            refBadge.className = 'tag tag-refsplit';
+            refBadge.textContent = '来源分流';
+            refBadge.title = '非 X / Twitter 来源（如直接打开）302 跳转至: ' + readableUrl(item.non_twitter_url);
+            urlTop.appendChild(refBadge);
+          }
+
           tdUrl.appendChild(urlTop);
           if (item.note) {
             var noteDiv = document.createElement('div');
@@ -1750,6 +1765,7 @@ export function renderAdminHtmlResponse(adminPath) {
         document.getElementById('statusCodeSelect').value = isEdit ? String(editItem.status_code) : '302';
         document.getElementById('noteInput').value = isEdit ? (editItem.note || '') : '';
         document.getElementById('twitterBotUrlInput').value = isEdit && editItem.twitter_bot_url ? readableUrl(editItem.twitter_bot_url) : '';
+        document.getElementById('nonTwitterUrlInput').value = isEdit && editItem.non_twitter_url ? readableUrl(editItem.non_twitter_url) : '';
         document.getElementById('smartRouteCheckbox').checked = isEdit ? (editItem.smart_route !== 0) : true;
         document.getElementById('wechatTipCheckbox').checked = isEdit ? Boolean(editItem.wechat_tip) : false;
         document.getElementById('lockLinkCheckbox').checked = isEdit ? Boolean(editItem.locked) : false;
@@ -2256,6 +2272,7 @@ export function renderAdminHtmlResponse(adminPath) {
           status_code: Number(document.getElementById('statusCodeSelect').value),
           note: document.getElementById('noteInput').value.trim(),
           twitter_bot_url: document.getElementById('twitterBotUrlInput').value.trim(),
+          non_twitter_url: document.getElementById('nonTwitterUrlInput').value.trim(),
           smart_route: document.getElementById('smartRouteCheckbox').checked,
           wechat_tip: document.getElementById('wechatTipCheckbox').checked,
           locked: document.getElementById('lockLinkCheckbox').checked
