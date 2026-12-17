@@ -23,7 +23,7 @@ const SCHEMA_SQL = fs.readFileSync(path.join(__dirname, '../schema.sql'), 'utf8'
 function createMockD1() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(SCHEMA_SQL);
-  const metrics = { linkClickUpdates: 0, totalWrites: 0 };
+  const metrics = { linkClickUpdates: 0, totalWrites: 0, rowsWritten: 0 };
 
   function makeStmt(sql, boundParams = []) {
     return {
@@ -49,10 +49,14 @@ function createMockD1() {
           }
         }
         const info = sqlite.prepare(sql).run(...boundParams);
+        const changed = Number(info.changes) || 0;
+        if (upper.startsWith('INSERT') || upper.startsWith('UPDATE') || upper.startsWith('DELETE')) {
+          metrics.rowsWritten += changed;
+        }
         return {
           success: true,
           results: [],
-          meta: { changes: Number(info.changes) || 0, last_row_id: Number(info.lastInsertRowid) || 0 },
+          meta: { changes: changed, last_row_id: Number(info.lastInsertRowid) || 0 },
         };
       },
     };
@@ -897,6 +901,178 @@ test('CF Workers 按来源分流：直接/非推特来源跳兜底地址且 0 �
     assert.equal(directAfterClear.headers.get('location'), 'https://real-offer.example.org/landing');
   } finally {
     sqliteOld.close();
+    db.close();
+  }
+});
+
+test('CF Workers 资源用量监控 (/api/usage 与 GraphQL 60s 缓存) 及 Cron 跳过单链省写入优化', async () => {
+  const db = createMockD1();
+  const probedUrls = [];
+  let graphqlCalls = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const s = String(url);
+    if (s === 'https://api.cloudflare.com/client/v4/graphql') {
+      graphqlCalls += 1;
+      const auth = (init.headers && (init.headers.Authorization || init.headers.authorization)) || '';
+      if (auth !== 'Bearer valid-readonly-analytics-token-123456') {
+        return new Response(JSON.stringify({ errors: [{ message: 'Authentication error' }] }), { status: 403 });
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            viewer: {
+              accounts: [
+                {
+                  workersInvocationsAdaptive: [
+                    { sum: { requests: 18500, errors: 2, subrequests: 900 }, dimensions: { scriptName: 'url-redirect' } },
+                    { sum: { requests: 500, errors: 0, subrequests: 10 }, dimensions: { scriptName: 'other-worker' } },
+                  ],
+                  d1AnalyticsAdaptiveGroups: [
+                    {
+                      sum: { rowsRead: 62000, rowsWritten: 9800, readQueries: 20000, writeQueries: 4900 },
+                      dimensions: { databaseId: '11111111-2222-3333-4444-555555555555' },
+                    },
+                    {
+                      sum: { rowsRead: 1000, rowsWritten: 200, readQueries: 300, writeQueries: 100 },
+                      dimensions: { databaseId: '99999999-8888-7777-6666-555555555555' },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    probedUrls.push(s);
+    return new Response('OK', { status: 200 });
+  };
+
+  const worker = createWorkerHandler({ pbkdf2Iterations: 1000, fetchImpl: mockFetch });
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: 'StrongCfPassword#2026!',
+    ADMIN_PATH: '/admin',
+    CF_ACCOUNT_ID: '0123456789abcdef0123456789abcdef',
+    CF_D1_DATABASE_ID: '11111111-2222-3333-4444-555555555555',
+    CF_WORKER_NAME: 'url-redirect',
+  };
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+    'CF-Connecting-IP': '203.0.113.71',
+  };
+
+  try {
+    const login = await callWorker(worker, env, 'https://go.example.com/admin/api/login', {
+      method: 'POST',
+      headers: baseHeaders,
+      body: JSON.stringify({ password: 'StrongCfPassword#2026!' }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...baseHeaders, Cookie: cookie };
+
+    // 1. 仅创建一个单链接路由 -> Cron 定时巡检应跳过单链，0 探测、0 D1 写入！
+    await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ domain: '*', slug: 'single', url: 'https://single.example.org/a' }),
+    });
+
+    const rowsWrittenBeforeCron = db.metrics.rowsWritten;
+    probedUrls.length = 0;
+    const c1 = createWaitUntilCollector();
+    await worker.scheduled({ cron: '*/3 * * * *' }, env, c1.ctx);
+    await c1.flush();
+    assert.equal(probedUrls.length, 0, '仅存在单链接路由时，Cron 定时巡检应跳过不探测');
+    assert.equal(db.metrics.rowsWritten, rowsWrittenBeforeCron, 'Cron 跳过单链接路由时实际 D1 rowsWritten 应为 0');
+
+    // 手动触发全量健康检测仍应检测单链接路由
+    const manualRes = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/health-check', {
+        method: 'POST',
+        headers: authed,
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(manualRes.checkedRoutes, 1);
+    assert.deepEqual(probedUrls, ['https://single.example.org/a']);
+
+    // 2. 未配置只读 Token 时调用 GET /api/usage：0 写库，返回本地实时存储体积与 Cron 估算
+    const writesBeforeUsage = db.metrics.totalWrites;
+    const usageNoToken = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/usage', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.71' },
+      })
+    ).json();
+    assert.equal(db.metrics.totalWrites, writesBeforeUsage, 'GET /api/usage 应为纯只读 0 D1 写入');
+    assert.equal(usageNoToken.analytics.configured, false);
+    assert.equal(usageNoToken.analytics.accountIdConfigured, true);
+    assert.ok(usageNoToken.local.databaseSizeBytes > 0, '本地数据库存储字节数应大于 0');
+    assert.equal(usageNoToken.local.tables.links, 1);
+    assert.equal(usageNoToken.local.tables.multiTargetLinks, 0);
+    assert.equal(usageNoToken.local.estimatedDailyCronWrites, 0, '无多备用线路时预计 Cron 写入应为 0');
+
+    // 3. 在线配置无效 Token 被拒绝且不写入 D1
+    const badCfg = await callWorker(worker, env, 'https://go.example.com/admin/api/usage/config', {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({ analytics_token: 'invalid-readonly-token-000000000000' }),
+    });
+    assert.equal(badCfg.status, 400);
+
+    // 4. 在线配置有效只读 Token -> 验证通过并实时返回官方用量
+    const okCfg = await callWorker(worker, env, 'https://go.example.com/admin/api/usage/config', {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({ analytics_token: 'valid-readonly-analytics-token-123456' }),
+    });
+    assert.equal(okCfg.status, 200);
+    const callsAfterSave = graphqlCalls;
+
+    // 紧接着调用 GET /api/usage 应直接命中 60 秒内存缓存，不再请求 GraphQL
+    const usageCached = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/usage', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.71' },
+      })
+    ).json();
+    assert.equal(usageCached.analytics.configured, true);
+    assert.equal(usageCached.analytics.cached, true);
+    assert.equal(graphqlCalls, callsAfterSave, '60 秒内重复查询应命中缓存');
+    assert.equal(usageCached.analytics.today.workersRequestsTotal, 19000);
+    assert.equal(usageCached.analytics.today.workersRequestsThisScript, 18500);
+    assert.equal(usageCached.analytics.today.d1RowsReadTotal, 63000);
+    assert.equal(usageCached.analytics.today.d1RowsReadThisDb, 62000);
+    assert.equal(usageCached.analytics.today.d1RowsWrittenTotal, 10000);
+    assert.equal(usageCached.analytics.today.d1RowsWrittenThisDb, 9800);
+
+    // 带 ?refresh=1 强制跳过缓存拉取最新数据
+    const usageForced = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/usage?refresh=1', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.71' },
+      })
+    ).json();
+    assert.equal(usageForced.analytics.cached, false);
+    assert.equal(graphqlCalls, callsAfterSave + 1);
+
+    // 5. 清除控制台保存的只读凭证 -> 恢复未配置状态
+    const clearRes = await callWorker(worker, env, 'https://go.example.com/admin/api/usage/config', {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({ clear: true }),
+    });
+    assert.equal(clearRes.status, 200);
+    const usageAfterClear = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/usage', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.71' },
+      })
+    ).json();
+    assert.equal(usageAfterClear.analytics.configured, false);
+    assert.equal(usageAfterClear.analytics.source, 'none');
+  } finally {
     db.close();
   }
 });

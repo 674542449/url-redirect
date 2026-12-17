@@ -549,6 +549,15 @@ export function createWorkerHandler(testOptions = {}) {
   let cachedPwFingerprint = '';
   let clickIpSaltCache = null;
   let bootstrappedFor = null;
+  let usageAnalyticsCache = null;
+
+  const CF_FREE_LIMITS = {
+    workersRequestsDaily: 100_000,
+    d1RowsReadDaily: 5_000_000,
+    d1RowsWrittenDaily: 100_000,
+    d1StorageBytes: 500 * 1024 * 1024,
+  };
+  const USAGE_CACHE_TTL_MS = 60 * 1000;
 
   function parseEnvConfig(env) {
     const rawPassword = String(env.ADMIN_PASSWORD || '').trim();
@@ -580,8 +589,10 @@ export function createWorkerHandler(testOptions = {}) {
       : [];
 
     const cfApiToken = String(env.CF_API_TOKEN || '').trim();
+    const cfAnalyticsToken = String(env.CF_ANALYTICS_TOKEN || '').trim();
     const cfAccountId = String(env.CF_ACCOUNT_ID || '').trim();
     const cfWorkerName = String(env.CF_WORKER_NAME || 'url-redirect').trim();
+    const cfD1DatabaseId = String(env.CF_D1_DATABASE_ID || '').trim();
 
     return {
       rawPassword,
@@ -597,8 +608,10 @@ export function createWorkerHandler(testOptions = {}) {
           ? Math.max(0, Number(env.HEALTH_CHECK_INTERVAL_SEC) || 0)
           : DEFAULT_PATROL_INTERVAL_SEC,
       cfApiToken,
+      cfAnalyticsToken,
       cfAccountId,
       cfWorkerName,
+      cfD1DatabaseId,
       cfAutoBindEnabled: Boolean(cfApiToken && cfAccountId),
     };
   }
@@ -1130,7 +1143,7 @@ export function createWorkerHandler(testOptions = {}) {
   // 边缘自动健康巡检与主备故障切换（乐观锁）
   // ==========================================================================
 
-  async function runHealthPatrol(db, { targetDomain = null, targetSlug = null } = {}) {
+  async function runHealthPatrol(db, { targetDomain = null, targetSlug = null, multiOnly = false } = {}) {
     let rows = [];
     if (targetSlug) {
       const one = await db
@@ -1149,10 +1162,14 @@ export function createWorkerHandler(testOptions = {}) {
       rows = all.results || [];
     }
 
-    const items = rows.map(normalizeRow).filter(Boolean);
+    let items = rows.map(normalizeRow).filter(Boolean);
+    if (multiOnly) {
+      // 定时 Cron 仅巡检配置了多条备用线路的规则，单链接路由跳过以最大化节省 D1 每日写入额度
+      items = items.filter((item) => item.targets.length > 1);
+    }
     const nowIso = new Date().toISOString();
     if (items.length === 0) {
-      if (!targetSlug) {
+      if (!targetSlug && !multiOnly) {
         await db
           .prepare("INSERT INTO settings (key, value) VALUES ('last_patrol_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
           .bind(nowIso)
@@ -1364,6 +1381,239 @@ export function createWorkerHandler(testOptions = {}) {
     } catch (err) {
       console.error('Failed to record unique click:', err);
     }
+  }
+
+  // ==========================================================================
+  // 资源用量监控：本地 D1 实时指标 + Cloudflare GraphQL 官方今日计费用量
+  // ==========================================================================
+
+  function maskIdentifier(val) {
+    const s = String(val || '').trim();
+    if (!s) return '';
+    if (s.length <= 8) return s.slice(0, 2) + '***';
+    return `${s.slice(0, 4)}...${s.slice(-4)}`;
+  }
+
+  async function getActiveUsageAnalyticsConfig(db, cfg) {
+    const envToken = cfg.cfAnalyticsToken || cfg.cfApiToken;
+    const rows = await db
+      .prepare("SELECT key, value FROM settings WHERE key IN ('cf_analytics_token', 'cf_account_id')")
+      .all();
+    const map = new Map((rows.results || []).map((r) => [String(r.key), String(r.value || '').trim()]));
+    const dbToken = map.get('cf_analytics_token') || '';
+    const dbAccountId = map.get('cf_account_id') || '';
+
+    const accountId = cfg.cfAccountId || dbAccountId;
+    if (envToken) {
+      return {
+        token: envToken,
+        accountId,
+        source: 'env',
+        workerName: cfg.cfWorkerName,
+        databaseId: cfg.cfD1DatabaseId,
+      };
+    }
+    if (dbToken) {
+      return {
+        token: dbToken,
+        accountId,
+        source: 'db',
+        workerName: cfg.cfWorkerName,
+        databaseId: cfg.cfD1DatabaseId,
+      };
+    }
+    return {
+      token: '',
+      accountId,
+      source: 'none',
+      workerName: cfg.cfWorkerName,
+      databaseId: cfg.cfD1DatabaseId,
+    };
+  }
+
+  async function collectLocalUsageMetrics(db, cfg) {
+    const nowMs = Date.now();
+    const [linksRes, clickIpsRow, domainsRow, auditRow, sessRow, patrolIntervalSec] = await Promise.all([
+      db.prepare('SELECT url, targets_json, enabled FROM links').all(),
+      db.prepare('SELECT COUNT(*) AS cnt FROM link_click_ips').first(),
+      db.prepare('SELECT COUNT(*) AS cnt FROM custom_domains').first(),
+      db.prepare('SELECT COUNT(*) AS cnt FROM audit_logs').first(),
+      db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE expires_at > ?').bind(nowMs).first(),
+      getConfiguredPatrolIntervalSec(db, cfg),
+    ]);
+
+    const linkRows = linksRes.results || [];
+    let enabledLinks = 0;
+    let multiTargetLinks = 0;
+    let multiEnabledLinks = 0;
+    for (const r of linkRows) {
+      const targets = parseTargetsFromRow(String(r.url || ''), r.targets_json);
+      const isEnabled = Number(r.enabled) !== 0;
+      if (isEnabled) enabledLinks += 1;
+      if (targets.length > 1) {
+        multiTargetLinks += 1;
+        if (isEnabled) multiEnabledLinks += 1;
+      }
+    }
+
+    // 线上 Cloudflare D1 查询元信息直接包含真实数据库体积 meta.size_after；本地 SQLite 测试则回退 PRAGMA
+    let databaseSizeBytes = Number(linksRes && linksRes.meta && linksRes.meta.size_after) || 0;
+    if (databaseSizeBytes <= 0) {
+      try {
+        const [pc, ps] = await Promise.all([
+          db.prepare('PRAGMA page_count').first(),
+          db.prepare('PRAGMA page_size').first(),
+        ]);
+        const pages = Number((pc && (pc.page_count ?? Object.values(pc)[0])) || 0);
+        const pageSize = Number((ps && (ps.page_size ?? Object.values(ps)[0])) || 0);
+        if (pages > 0 && pageSize > 0) databaseSizeBytes = pages * pageSize;
+      } catch {
+        databaseSizeBytes = 0;
+      }
+    }
+
+    // wrangler.toml 触发器为每 3 分钟 (480 次/天)，实际巡检写入仅发生于配置了多备用线路的启用规则
+    const estimatedDailyCronRequests = 480;
+    const effectiveInterval = patrolIntervalSec > 0 ? Math.max(180, patrolIntervalSec) : 0;
+    const dailyPatrolRuns = effectiveInterval > 0 ? Math.round(86400 / effectiveInterval) : 0;
+    const estimatedDailyCronWrites =
+      dailyPatrolRuns > 0 && multiEnabledLinks > 0
+        ? dailyPatrolRuns * (Math.min(multiEnabledLinks, maxUrlsPerPatrol) + 1)
+        : 0;
+
+    return {
+      databaseSizeBytes,
+      tables: {
+        links: linkRows.length,
+        enabledLinks,
+        multiTargetLinks,
+        multiEnabledLinks,
+        clickIps: Number(clickIpsRow && clickIpsRow.cnt) || 0,
+        domains: Number(domainsRow && domainsRow.cnt) || 0,
+        auditLogs: Number(auditRow && auditRow.cnt) || 0,
+        activeSessions: Number(sessRow && sessRow.cnt) || 0,
+      },
+      patrolIntervalSec,
+      estimatedDailyCronRequests,
+      estimatedDailyCronWrites,
+    };
+  }
+
+  async function fetchCloudflareAnalyticsUsage({ accountId, token, workerName, databaseId }) {
+    const now = new Date();
+    const todayUtc = now.toISOString().slice(0, 10);
+    const datetimeStart = `${todayUtc}T00:00:00Z`;
+    const datetimeEnd = now.toISOString();
+
+    const query = `
+      query GetDailyUsage($accountTag: String!, $datetimeStart: Time!, $datetimeEnd: Time!, $todayDate: Date!) {
+        viewer {
+          accounts(filter: { accountTag: $accountTag }) {
+            workersInvocationsAdaptive(
+              limit: 100
+              filter: { datetime_geq: $datetimeStart, datetime_leq: $datetimeEnd }
+            ) {
+              sum { requests errors subrequests }
+              dimensions { scriptName }
+            }
+            d1AnalyticsAdaptiveGroups(
+              limit: 100
+              filter: { date_geq: $todayDate, date_leq: $todayDate }
+            ) {
+              sum { rowsRead rowsWritten readQueries writeQueries }
+              dimensions { databaseId }
+            }
+          }
+        }
+      }
+    `;
+
+    const res = await fetchImpl('https://api.cloudflare.com/client/v4/graphql', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        query,
+        variables: {
+          accountTag: accountId,
+          datetimeStart,
+          datetimeEnd,
+          todayDate: todayUtc,
+        },
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || (Array.isArray(json.errors) && json.errors.length > 0)) {
+      const firstErr =
+        (Array.isArray(json.errors) && json.errors[0] && json.errors[0].message) || `HTTP ${res.status}`;
+      return { ok: false, error: `Cloudflare GraphQL 接口返回异常：${String(firstErr).slice(0, 140)}` };
+    }
+
+    const accounts = json && json.data && json.data.viewer && json.data.viewer.accounts;
+    const acc = Array.isArray(accounts) && accounts[0] ? accounts[0] : {};
+    const workerGroups = Array.isArray(acc.workersInvocationsAdaptive) ? acc.workersInvocationsAdaptive : [];
+    const d1Groups = Array.isArray(acc.d1AnalyticsAdaptiveGroups) ? acc.d1AnalyticsAdaptiveGroups : [];
+
+    let workersRequestsTotal = 0;
+    let workersRequestsThisScript = 0;
+    let workersErrorsTotal = 0;
+    let workersSubrequestsTotal = 0;
+    for (const g of workerGroups) {
+      const reqs = Number(g && g.sum && g.sum.requests) || 0;
+      const errs = Number(g && g.sum && g.sum.errors) || 0;
+      const subs = Number(g && g.sum && g.sum.subrequests) || 0;
+      workersRequestsTotal += reqs;
+      workersErrorsTotal += errs;
+      workersSubrequestsTotal += subs;
+      const script = String((g && g.dimensions && g.dimensions.scriptName) || '');
+      if (workerName && script === workerName) {
+        workersRequestsThisScript += reqs;
+      }
+    }
+
+    let d1RowsReadTotal = 0;
+    let d1RowsWrittenTotal = 0;
+    let d1RowsReadThisDb = 0;
+    let d1RowsWrittenThisDb = 0;
+    let d1ReadQueriesTotal = 0;
+    let d1WriteQueriesTotal = 0;
+    for (const g of d1Groups) {
+      const rr = Number(g && g.sum && g.sum.rowsRead) || 0;
+      const rw = Number(g && g.sum && g.sum.rowsWritten) || 0;
+      const rq = Number(g && g.sum && g.sum.readQueries) || 0;
+      const wq = Number(g && g.sum && g.sum.writeQueries) || 0;
+      d1RowsReadTotal += rr;
+      d1RowsWrittenTotal += rw;
+      d1ReadQueriesTotal += rq;
+      d1WriteQueriesTotal += wq;
+      const dbId = String((g && g.dimensions && g.dimensions.databaseId) || '');
+      if (databaseId && dbId === databaseId) {
+        d1RowsReadThisDb += rr;
+        d1RowsWrittenThisDb += rw;
+      }
+    }
+
+    return {
+      ok: true,
+      fetchedAt: now.toISOString(),
+      todayUtc,
+      today: {
+        workersRequestsTotal,
+        workersRequestsThisScript,
+        workersErrorsTotal,
+        workersSubrequestsTotal,
+        d1RowsReadTotal,
+        d1RowsReadThisDb,
+        d1RowsWrittenTotal,
+        d1RowsWrittenThisDb,
+        d1ReadQueriesTotal,
+        d1WriteQueriesTotal,
+      },
+    };
   }
 
   // ==========================================================================
@@ -1825,6 +2075,146 @@ export function createWorkerHandler(testOptions = {}) {
           reqCtx
         );
         return jsonResponse({ ok: true, intervalSec: normalizedSec });
+      }
+
+      if (subPath === '/usage' && method === 'GET') {
+        const forceRefresh = reqCtx.url.searchParams.get('refresh') === '1';
+        const todayUtc = new Date().toISOString().slice(0, 10);
+        const [local, activeCfg] = await Promise.all([
+          collectLocalUsageMetrics(db, cfg),
+          getActiveUsageAnalyticsConfig(db, cfg),
+        ]);
+
+        const analytics = {
+          configured: Boolean(activeCfg.token && activeCfg.accountId),
+          source: activeCfg.source,
+          accountIdConfigured: Boolean(activeCfg.accountId),
+          accountIdMasked: maskIdentifier(activeCfg.accountId),
+          workerName: activeCfg.workerName,
+          databaseIdMasked: maskIdentifier(activeCfg.databaseId),
+          fetchedAt: null,
+          cached: false,
+          error: '',
+          today: null,
+        };
+
+        if (activeCfg.token && activeCfg.accountId) {
+          const cacheKey = `${activeCfg.accountId}:${todayUtc}:${activeCfg.source}`;
+          if (
+            !forceRefresh &&
+            usageAnalyticsCache &&
+            usageAnalyticsCache.key === cacheKey &&
+            Date.now() - usageAnalyticsCache.at < USAGE_CACHE_TTL_MS
+          ) {
+            analytics.fetchedAt = usageAnalyticsCache.fetchedAt;
+            analytics.cached = true;
+            analytics.today = usageAnalyticsCache.today;
+          } else {
+            try {
+              const live = await fetchCloudflareAnalyticsUsage(activeCfg);
+              if (live.ok) {
+                analytics.fetchedAt = live.fetchedAt;
+                analytics.today = live.today;
+                usageAnalyticsCache = {
+                  key: cacheKey,
+                  at: Date.now(),
+                  fetchedAt: live.fetchedAt,
+                  today: live.today,
+                };
+              } else {
+                analytics.error = live.error;
+              }
+            } catch (err) {
+              analytics.error = `连接 Cloudflare Analytics 接口失败：${summarizeProbeError(err)}`;
+            }
+          }
+        }
+
+        return jsonResponse({
+          todayUtc,
+          resetWindow: '每日 00:00 UTC（北京时间 08:00）重置',
+          limits: CF_FREE_LIMITS,
+          local,
+          analytics,
+        });
+      }
+
+      if (subPath === '/usage/config' && method === 'PUT') {
+        const body = await readJsonBody(request, MAX_LOGIN_BODY_BYTES);
+        if (body.clear) {
+          await db
+            .prepare("DELETE FROM settings WHERE key IN ('cf_analytics_token', 'cf_account_id')")
+            .run();
+          usageAnalyticsCache = null;
+          await writeAudit(db, 'USAGE_CONFIG', 'analytics', '已清除控制台保存的只读监控凭证', reqCtx);
+          return jsonResponse({ ok: true, message: '已清除控制台保存的只读监控凭证' });
+        }
+
+        const currentCfg = await getActiveUsageAnalyticsConfig(db, cfg);
+        const submittedAccountId = stripInvisibleChars(String(body.account_id || '')).trim();
+        const submittedToken = stripInvisibleChars(String(body.analytics_token || '')).trim();
+        const nextAccountId = submittedAccountId || currentCfg.accountId;
+
+        if (!nextAccountId || !/^[a-f0-9]{32}$/i.test(nextAccountId)) {
+          return jsonResponse({ error: '请输入有效的 32 位 Cloudflare Account ID' }, 400);
+        }
+        if (!submittedToken || submittedToken.length < 20 || submittedToken.length > 256) {
+          return jsonResponse({ error: '请输入有效的 Cloudflare 只读 API Token' }, 400);
+        }
+
+        // 保存前先实测只读 Token 能否正常读取 Cloudflare GraphQL 用量，防止写入无效凭证
+        let verifyRes;
+        try {
+          verifyRes = await fetchCloudflareAnalyticsUsage({
+            accountId: nextAccountId,
+            token: submittedToken,
+            workerName: cfg.cfWorkerName,
+            databaseId: cfg.cfD1DatabaseId,
+          });
+        } catch (err) {
+          return jsonResponse(
+            { error: `验证只读 Token 时网络异常：${summarizeProbeError(err)}` },
+            400
+          );
+        }
+        if (!verifyRes.ok) {
+          return jsonResponse(
+            { error: `凭证验证未通过（请确认已勾选 Account Analytics: Read 权限）：${verifyRes.error}` },
+            400
+          );
+        }
+
+        await db.batch([
+          db
+            .prepare(
+              "INSERT INTO settings (key, value) VALUES ('cf_analytics_token', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+            .bind(submittedToken),
+          db
+            .prepare(
+              "INSERT INTO settings (key, value) VALUES ('cf_account_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+            .bind(nextAccountId),
+        ]);
+        usageAnalyticsCache = {
+          key: `${nextAccountId}:${verifyRes.todayUtc}:db`,
+          at: Date.now(),
+          fetchedAt: verifyRes.fetchedAt,
+          today: verifyRes.today,
+        };
+        await writeAudit(
+          db,
+          'USAGE_CONFIG',
+          'analytics',
+          `已配置 Cloudflare 只读用量监控 (Account: ${maskIdentifier(nextAccountId)})`,
+          reqCtx
+        );
+        return jsonResponse({
+          ok: true,
+          message: '只读监控凭证验证通过并已启用',
+          today: verifyRes.today,
+          fetchedAt: verifyRes.fetchedAt,
+        });
       }
 
       if (subPath === '/security/logs' && method === 'GET') {
@@ -2729,7 +3119,7 @@ export function createWorkerHandler(testOptions = {}) {
       }
     }
 
-    const job = runHealthPatrol(db);
+    const job = runHealthPatrol(db, { multiOnly: true });
     if (ctx && typeof ctx.waitUntil === 'function') {
       ctx.waitUntil(job);
     } else {

@@ -830,6 +830,61 @@ export function renderAdminHtmlResponse(adminPath) {
     .audit-detail { color: #334155; word-break: break-all; }
     .audit-meta { color: var(--muted); margin-top: 2px; }
 
+    .usage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .usage-card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .usage-card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .usage-card-title { font-size: 13px; font-weight: 600; color: var(--text); }
+    .usage-card-pct { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--muted); }
+    .usage-card-val { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); margin-bottom: 8px; }
+    .usage-card-limit { font-size: 12px; font-weight: 400; color: var(--muted); }
+    .progress-track {
+      width: 100%;
+      height: 7px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 8px;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--primary);
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .progress-bar.warn { background: #d97706; }
+    .progress-bar.danger { background: #b91c1c; }
+    .usage-card-sub { font-size: 12px; color: var(--muted); line-height: 1.5; }
+    .usage-kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    .usage-kv {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .usage-kv-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .usage-kv-num { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+
     .toast {
       position: fixed;
       bottom: 24px;
@@ -864,6 +919,7 @@ export function renderAdminHtmlResponse(adminPath) {
       <span id="domainBadge" class="domain-pill"></span>
     </div>
     <div id="navActions" class="nav-actions hidden">
+      <button id="usageBtn" class="btn btn-outline btn-sm" type="button">资源用量</button>
       <button id="domainsBtn" class="btn btn-outline btn-sm" type="button">域名管理</button>
       <button id="securityBtn" class="btn btn-outline btn-sm" type="button">安全与审计</button>
       <button id="exportBtn" class="btn btn-outline btn-sm" type="button">导出配置</button>
@@ -1079,7 +1135,7 @@ export function renderAdminHtmlResponse(adminPath) {
           <div>
             <div style="font-weight: 600; font-size: 14px;">健康巡检周期</div>
             <div style="font-size: 12px; color: var(--muted); margin-top: 2px;">
-              定时检测启用中规则的目标可用性，主地址不可达时自动切换至备用线路。
+              定时巡检配置了多条备用线路的启用规则（单链不消耗定时写库额度），主地址不可达时自动切换至备用线路。
             </div>
           </div>
           <div style="display: flex; gap: 8px; align-items: center;">
@@ -1163,6 +1219,126 @@ export function renderAdminHtmlResponse(adminPath) {
     <div>
       <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">已绑定域名</div>
       <div id="domainsListWrap" class="domain-list"></div>
+    </div>
+  </dialog>
+
+  <!-- Cloudflare 资源用量与配额监控原生弹窗 -->
+  <dialog id="usageModal" class="native-dialog modal modal-lg" aria-labelledby="usageModalTitle" closedby="any">
+    <div class="modal-header">
+      <h1 id="usageModalTitle">资源用量与配额监控</h1>
+      <div style="display: flex; gap: 8px; align-items: center;">
+        <button id="refreshUsageBtn" class="btn btn-outline btn-sm" type="button">刷新数据</button>
+        <button id="closeUsageModalBtn" class="btn btn-outline btn-sm" type="button" aria-label="关闭">关闭</button>
+      </div>
+    </div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; font-size: 12px; color: var(--muted);">
+      <span id="usageResetMeta">统计周期：每日 00:00 UTC（北京时间 08:00）重置</span>
+      <span id="usageSourceBadge" class="tag tag-302">加载中</span>
+    </div>
+
+    <div id="usageErrorBanner" class="lock-alert hidden" style="margin-bottom: 14px;"></div>
+
+    <div class="usage-grid">
+      <div class="usage-card">
+        <div class="usage-card-head">
+          <span class="usage-card-title">Workers 每日请求数</span>
+          <span id="usageReqPct" class="usage-card-pct">--</span>
+        </div>
+        <div class="usage-card-val">
+          <span id="usageReqVal">--</span>
+          <span class="usage-card-limit"> / 100,000 次</span>
+        </div>
+        <div class="progress-track"><div id="usageReqBar" class="progress-bar"></div></div>
+        <div id="usageReqSub" class="usage-card-sub">统计全账号 Workers 当日请求数</div>
+      </div>
+
+      <div class="usage-card">
+        <div class="usage-card-head">
+          <span class="usage-card-title">D1 每日写入行数</span>
+          <span id="usageWritePct" class="usage-card-pct">--</span>
+        </div>
+        <div class="usage-card-val">
+          <span id="usageWriteVal">--</span>
+          <span class="usage-card-limit"> / 100,000 行</span>
+        </div>
+        <div class="progress-track"><div id="usageWriteBar" class="progress-bar"></div></div>
+        <div id="usageWriteSub" class="usage-card-sub">爬虫、非推特分流及重复 IP 均为 0 写入</div>
+      </div>
+
+      <div class="usage-card">
+        <div class="usage-card-head">
+          <span class="usage-card-title">D1 每日读取行数</span>
+          <span id="usageReadPct" class="usage-card-pct">--</span>
+        </div>
+        <div class="usage-card-val">
+          <span id="usageReadVal">--</span>
+          <span class="usage-card-limit"> / 5,000,000 行</span>
+        </div>
+        <div class="progress-track"><div id="usageReadBar" class="progress-bar"></div></div>
+        <div id="usageReadSub" class="usage-card-sub">前台跳转均使用主键索引查询</div>
+      </div>
+
+      <div class="usage-card">
+        <div class="usage-card-head">
+          <span class="usage-card-title">D1 数据库存储占用</span>
+          <span id="usageStoragePct" class="usage-card-pct">--</span>
+        </div>
+        <div class="usage-card-val">
+          <span id="usageStorageVal">--</span>
+          <span class="usage-card-limit"> / 500 MB（单库上限）</span>
+        </div>
+        <div class="progress-track"><div id="usageStorageBar" class="progress-bar"></div></div>
+        <div id="usageStorageSub" class="usage-card-sub">实时读取当前数据库物理存储大小</div>
+      </div>
+    </div>
+
+    <div class="sec-box">
+      <div style="font-weight: 600; font-size: 13px; margin-bottom: 10px;">数据库实时记录与定时任务开销（本地只读统计，不消耗写入额度）</div>
+      <div class="usage-kv-grid">
+        <div class="usage-kv">
+          <div class="usage-kv-label">路由规则 / 多线路</div>
+          <div id="usageKvLinks" class="usage-kv-num">--</div>
+        </div>
+        <div class="usage-kv">
+          <div class="usage-kv-label">独立 IP 去重记录</div>
+          <div id="usageKvIps" class="usage-kv-num">--</div>
+        </div>
+        <div class="usage-kv">
+          <div class="usage-kv-label">审计日志 / 在线会话</div>
+          <div id="usageKvAudit" class="usage-kv-num">--</div>
+        </div>
+        <div class="usage-kv">
+          <div class="usage-kv-label">预计每日 Cron 写入</div>
+          <div id="usageKvCron" class="usage-kv-num">--</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sec-box" style="margin-bottom: 0;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+        <div>
+          <div style="font-weight: 600; font-size: 13px;">Cloudflare 官方实时计费接口配置</div>
+          <div id="usageConfigDesc" style="font-size: 12px; color: var(--muted); margin-top: 3px;">
+            配置仅含 Account Analytics: Read 只读权限的 API Token 后，可实时同步官方当日请求与 D1 读写配额。
+          </div>
+        </div>
+        <div style="display: flex; gap: 8px;">
+          <button id="toggleUsageConfigBtn" type="button" class="btn btn-outline btn-sm">配置只读凭证</button>
+          <button id="clearUsageConfigBtn" type="button" class="btn btn-danger-ghost btn-sm hidden" style="border: 1px solid #fecaca;">清除凭证</button>
+        </div>
+      </div>
+
+      <form id="usageConfigForm" class="hidden" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
+        <div style="font-size: 12px; color: #334155; line-height: 1.7; margin-bottom: 10px;">
+          在 Cloudflare 控制台前往 <strong>My Profile &gt; API Tokens &gt; Create Custom Token</strong>，权限仅需选择 <strong>Account &gt; Account Analytics &gt; Read</strong>，生成后粘贴下方验证保存（也可通过 <code>wrangler secret put CF_ANALYTICS_TOKEN</code> 配置）。
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 10px;">
+          <input id="usageAccountIdInput" type="text" class="input" placeholder="Cloudflare Account ID（已预设时可留空）" />
+          <input id="usageTokenInput" type="password" class="input" placeholder="Cloudflare 只读 API Token" required autocomplete="off" />
+        </div>
+        <button id="saveUsageConfigBtn" type="submit" class="btn btn-primary btn-sm">验证并启用</button>
+      </form>
     </div>
   </dialog>
 
@@ -1782,6 +1958,8 @@ export function renderAdminHtmlResponse(adminPath) {
         document.getElementById('securityModal').classList.add('hidden');
         var dlg = document.getElementById('domainsModal');
         if (dlg && dlg.open) dlg.close();
+        var usageDlg = document.getElementById('usageModal');
+        if (usageDlg && usageDlg.open) usageDlg.close();
       }
 
       function renderDomainsList() {
@@ -1990,9 +2168,166 @@ export function renderAdminHtmlResponse(adminPath) {
           LINK_TOGGLE: '变更规则状态',
           LINK_LOCK: '变更保护锁状态',
           LINK_DELETE: '删除路由规则',
-          LINK_IMPORT: '批量导入规则'
+          LINK_IMPORT: '批量导入规则',
+          USAGE_CONFIG: '变更资源监控配置'
         };
         return map[act] || act;
+      }
+
+      function formatBytes(bytes) {
+        var n = Number(bytes) || 0;
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / (1024 * 1024)).toFixed(2) + ' MB';
+      }
+
+      function setUsageBar(barId, pctId, used, limit) {
+        var bar = document.getElementById(barId);
+        var pctEl = document.getElementById(pctId);
+        if (used === null || used === undefined || !limit) {
+          bar.style.width = '0%';
+          bar.className = 'progress-bar';
+          pctEl.textContent = '--';
+          pctEl.style.color = '#64748b';
+          return;
+        }
+        var ratio = (used / limit) * 100;
+        var clamped = Math.min(100, Math.max(0, ratio));
+        bar.style.width = clamped.toFixed(1) + '%';
+        if (ratio >= 90) {
+          bar.className = 'progress-bar danger';
+          pctEl.style.color = '#b91c1c';
+        } else if (ratio >= 70) {
+          bar.className = 'progress-bar warn';
+          pctEl.style.color = '#b45309';
+        } else {
+          bar.className = 'progress-bar';
+          pctEl.style.color = '#1d4ed8';
+        }
+        pctEl.textContent = (ratio < 0.1 && used > 0 ? '<0.1' : ratio.toFixed(1)) + '%';
+      }
+
+      function renderUsageModal(data) {
+        var limits = data.limits || {};
+        var local = data.local || {};
+        var tables = local.tables || {};
+        var an = data.analytics || {};
+
+        var metaParts = ['今日 (' + (data.todayUtc || '') + ' UTC)', data.resetWindow || ''];
+        if (an.fetchedAt) metaParts.push('更新: ' + formatTime(an.fetchedAt) + (an.cached ? ' (缓存)' : ''));
+        document.getElementById('usageResetMeta').textContent = metaParts.filter(Boolean).join(' · ');
+
+        var srcBadge = document.getElementById('usageSourceBadge');
+        var errBanner = document.getElementById('usageErrorBanner');
+        if (an.error) {
+          errBanner.textContent = an.error;
+          errBanner.classList.remove('hidden');
+        } else {
+          errBanner.classList.add('hidden');
+        }
+
+        if (an.configured && an.today) {
+          srcBadge.className = 'tag tag-safe';
+          srcBadge.textContent = an.source === 'env' ? '官方实时数据 (环境变量)' : '官方实时数据';
+          var t = an.today;
+
+          document.getElementById('usageReqVal').textContent = (t.workersRequestsTotal || 0).toLocaleString();
+          setUsageBar('usageReqBar', 'usageReqPct', t.workersRequestsTotal || 0, limits.workersRequestsDaily || 100000);
+          document.getElementById('usageReqSub').textContent =
+            '本服务 ' + (t.workersRequestsThisScript || 0).toLocaleString() + ' 次 · 异常 ' + (t.workersErrorsTotal || 0) + ' 次 · Cron 固定约 ' + (local.estimatedDailyCronRequests || 480) + ' 次/天';
+
+          document.getElementById('usageWriteVal').textContent = (t.d1RowsWrittenTotal || 0).toLocaleString();
+          setUsageBar('usageWriteBar', 'usageWritePct', t.d1RowsWrittenTotal || 0, limits.d1RowsWrittenDaily || 100000);
+          document.getElementById('usageWriteSub').textContent =
+            '本库 ' + (t.d1RowsWrittenThisDb || 0).toLocaleString() + ' 行 · 写查询 ' + (t.d1WriteQueriesTotal || 0).toLocaleString() + ' 次';
+
+          document.getElementById('usageReadVal').textContent = (t.d1RowsReadTotal || 0).toLocaleString();
+          setUsageBar('usageReadBar', 'usageReadPct', t.d1RowsReadTotal || 0, limits.d1RowsReadDaily || 5000000);
+          document.getElementById('usageReadSub').textContent =
+            '本库 ' + (t.d1RowsReadThisDb || 0).toLocaleString() + ' 行 · 读查询 ' + (t.d1ReadQueriesTotal || 0).toLocaleString() + ' 次';
+        } else {
+          srcBadge.className = an.configured ? 'tag tag-dead' : 'tag tag-301';
+          srcBadge.textContent = an.configured ? '官方接口异常' : '仅本地指标（未接入只读 Token）';
+
+          document.getElementById('usageReqVal').textContent = '未接入';
+          setUsageBar('usageReqBar', 'usageReqPct', null, 0);
+          document.getElementById('usageReqSub').textContent =
+            '配置只读凭证后实时同步（含 Cron 固定 ' + (local.estimatedDailyCronRequests || 480) + ' 次/天）';
+
+          document.getElementById('usageWriteVal').textContent = '未接入';
+          setUsageBar('usageWriteBar', 'usageWritePct', null, 0);
+          document.getElementById('usageWriteSub').textContent =
+            '预计 Cron 定时写入约 ' + (local.estimatedDailyCronWrites || 0).toLocaleString() + ' 行/天（仅巡检多线路）';
+
+          document.getElementById('usageReadVal').textContent = '未接入';
+          setUsageBar('usageReadBar', 'usageReadPct', null, 0);
+          document.getElementById('usageReadSub').textContent = '单次短链访问仅索引读取约 2-3 行';
+        }
+
+        // D1 存储占用始终可开箱展示
+        var dbBytes = Number(local.databaseSizeBytes) || 0;
+        document.getElementById('usageStorageVal').textContent = formatBytes(dbBytes);
+        setUsageBar('usageStorageBar', 'usageStoragePct', dbBytes, limits.d1StorageBytes || (500 * 1024 * 1024));
+        document.getElementById('usageStorageSub').textContent =
+          '路由 ' + (tables.links || 0) + ' 条 · 去重 IP ' + (tables.clickIps || 0).toLocaleString() + ' 条 · 域名 ' + (tables.domains || 0) + ' 个';
+
+        document.getElementById('usageKvLinks').textContent = (tables.links || 0) + ' / ' + (tables.multiTargetLinks || 0);
+        document.getElementById('usageKvIps').textContent = (tables.clickIps || 0).toLocaleString();
+        document.getElementById('usageKvAudit').textContent = (tables.auditLogs || 0) + ' / ' + (tables.activeSessions || 0);
+        document.getElementById('usageKvCron').textContent = (local.estimatedDailyCronWrites || 0).toLocaleString() + ' 行/天';
+
+        var cfgDesc = document.getElementById('usageConfigDesc');
+        var toggleBtn = document.getElementById('toggleUsageConfigBtn');
+        var clearBtn = document.getElementById('clearUsageConfigBtn');
+        var accInput = document.getElementById('usageAccountIdInput');
+
+        if (an.accountIdConfigured) {
+          accInput.placeholder = 'Cloudflare Account ID（已识别 ' + an.accountIdMasked + '，可留空）';
+          accInput.required = false;
+        } else {
+          accInput.placeholder = '请输入 32 位 Cloudflare Account ID';
+          accInput.required = true;
+        }
+
+        if (an.source === 'env') {
+          cfgDesc.textContent = '已通过环境变量接入 Cloudflare 官方实时用量监控（Account: ' + an.accountIdMasked + '）。';
+          toggleBtn.classList.add('hidden');
+          clearBtn.classList.add('hidden');
+          document.getElementById('usageConfigForm').classList.add('hidden');
+        } else if (an.source === 'db') {
+          cfgDesc.textContent = '已接入 Cloudflare 官方实时用量监控（Account: ' + an.accountIdMasked + '）。';
+          toggleBtn.classList.remove('hidden');
+          toggleBtn.textContent = '更新凭证';
+          clearBtn.classList.remove('hidden');
+        } else {
+          cfgDesc.textContent = '配置仅含 Account Analytics: Read 只读权限的 API Token 后，即可实时同步官方当日请求与 D1 读写配额。';
+          toggleBtn.classList.remove('hidden');
+          toggleBtn.textContent = '配置只读凭证';
+          clearBtn.classList.add('hidden');
+        }
+      }
+
+      async function loadUsageData(forceRefresh) {
+        var btn = document.getElementById('refreshUsageBtn');
+        btn.disabled = true;
+        btn.textContent = '加载中...';
+        try {
+          var data = await apiFetch('/usage' + (forceRefresh ? '?refresh=1' : ''));
+          renderUsageModal(data);
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '刷新数据';
+        }
+      }
+
+      async function openUsageModal() {
+        var dlg = document.getElementById('usageModal');
+        document.getElementById('securityModal').classList.add('hidden');
+        document.getElementById('usageConfigForm').classList.add('hidden');
+        if (!dlg.open) dlg.showModal();
+        await loadUsageData(false);
       }
 
       async function openSecurityModal() {
@@ -2131,6 +2466,55 @@ export function renderAdminHtmlResponse(adminPath) {
         sessionRequiresTotp = Boolean(sess.totpRequired);
         showView('login');
         showToast('已注销全部登录会话');
+      };
+
+      document.getElementById('usageBtn').onclick = openUsageModal;
+      document.getElementById('refreshUsageBtn').onclick = function () { loadUsageData(true); };
+      document.getElementById('closeUsageModalBtn').onclick = function () {
+        var dlg = document.getElementById('usageModal');
+        if (dlg && dlg.open) dlg.close();
+      };
+      document.getElementById('toggleUsageConfigBtn').onclick = function () {
+        var f = document.getElementById('usageConfigForm');
+        f.classList.toggle('hidden');
+        if (!f.classList.contains('hidden')) {
+          document.getElementById('usageTokenInput').focus();
+        }
+      };
+      document.getElementById('clearUsageConfigBtn').onclick = async function () {
+        if (!window.confirm('确认清除控制台保存的只读监控凭证？')) return;
+        try {
+          await apiFetch('/usage/config', { method: 'PUT', body: { clear: true } });
+          showToast('已清除只读监控凭证');
+          document.getElementById('usageConfigForm').classList.add('hidden');
+          await loadUsageData(true);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      };
+      document.getElementById('usageConfigForm').onsubmit = async function (e) {
+        e.preventDefault();
+        var btn = document.getElementById('saveUsageConfigBtn');
+        btn.disabled = true;
+        btn.textContent = '验证中...';
+        try {
+          var res = await apiFetch('/usage/config', {
+            method: 'PUT',
+            body: {
+              account_id: document.getElementById('usageAccountIdInput').value.trim(),
+              analytics_token: document.getElementById('usageTokenInput').value.trim()
+            }
+          });
+          document.getElementById('usageTokenInput').value = '';
+          document.getElementById('usageConfigForm').classList.add('hidden');
+          showToast(res.message || '只读监控凭证已启用');
+          await loadUsageData(false);
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '验证并启用';
+        }
       };
 
       document.getElementById('domainsBtn').onclick = openDomainsModal;

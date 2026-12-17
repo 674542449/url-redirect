@@ -12,6 +12,10 @@ ADMIN_PATH = "/admin"
 PRIMARY_DOMAINS = ""
 ADMIN_IP_ALLOWLIST = ""
 HEALTH_CHECK_INTERVAL_SEC = "180"
+# 可选：用于后台「资源用量」面板按单库与脚本精准过滤（敏感只读 Token 请用 `wrangler secret put CF_ANALYTICS_TOKEN` 或在后台录入）
+# CF_ACCOUNT_ID = ""
+# CF_D1_DATABASE_ID = ""
+# CF_WORKER_NAME = "url-redirect"
 
 # 每 3 分钟自动巡检多备用链接存活并无缝故障切换（如在后台关闭或调大周期会自动按设定节流）
 [triggers]
