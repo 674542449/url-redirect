@@ -359,27 +359,47 @@ function isTwitterBot(ua) {
   return /Twitterbot/i.test(String(ua));
 }
 
-export function isFromTwitterTraffic(ua, referer) {
+export function extractTwitterSourceInfo(ua, referer) {
   const cleanUa = String(ua || '').trim();
-  if (isTwitterBot(cleanUa)) return false;
+  if (isTwitterBot(cleanUa)) return null;
 
   const cleanRef = String(referer || '').trim();
   if (cleanRef) {
     if (/^android-app:\/\/com\.twitter\.android(?:\/|$)/i.test(cleanRef)) {
-      return true;
+      return { url: 'android-app://com.twitter.android/', type: 'app' };
     }
     try {
       const refUrl = new URL(cleanRef);
       if (refUrl.protocol === 'https:' || refUrl.protocol === 'http:') {
         const host = refUrl.hostname.toLowerCase();
+        if (host === 't.co') {
+          const cleanPath = refUrl.pathname.replace(/\/+$/, '');
+          const mTco = cleanPath.match(/^\/([A-Za-z0-9_-]{1,64})$/);
+          if (mTco) {
+            return { url: `https://t.co/${mTco[1]}`, type: 'tco_link' };
+          }
+          return { url: 'https://t.co/', type: 'tco_origin' };
+        }
         if (
-          host === 't.co' ||
           host === 'x.com' ||
           host.endsWith('.x.com') ||
           host === 'twitter.com' ||
           host.endsWith('.twitter.com')
         ) {
-          return true;
+          const cleanPath = refUrl.pathname.replace(/\/+$/, '');
+          const mWebStatus = cleanPath.match(/^\/i\/(?:web\/)?status\/(\d{1,30})(?:\/|$)/i);
+          if (mWebStatus) {
+            return { url: `https://x.com/i/web/status/${mWebStatus[1]}`, type: 'post' };
+          }
+          const mUserStatus = cleanPath.match(/^\/([A-Za-z0-9_]{1,30})\/status\/(\d{1,30})(?:\/|$)/i);
+          if (mUserStatus) {
+            return {
+              url: `https://x.com/${mUserStatus[1].toLowerCase()}/status/${mUserStatus[2]}`,
+              type: 'post',
+            };
+          }
+          const normalizedPath = cleanPath ? cleanPath.slice(0, 260) : '/';
+          return { url: `https://x.com${normalizedPath}`.slice(0, 300), type: 'x_page' };
         }
       }
     } catch {
@@ -387,14 +407,23 @@ export function isFromTwitterTraffic(ua, referer) {
     }
   }
 
-  if (
-    cleanUa &&
-    /(?:TwitterAndroid|Twitter for iPhone|Twitter for iPad|TwitterIpad|\bTwitter\/\d)/i.test(cleanUa)
-  ) {
-    return true;
+  if (cleanUa) {
+    if (/Twitter for iPhone|Twitter for iPad|TwitterIpad/i.test(cleanUa)) {
+      return { url: 'app://twitter-ios', type: 'app' };
+    }
+    if (/TwitterAndroid/i.test(cleanUa)) {
+      return { url: 'app://twitter-android', type: 'app' };
+    }
+    if (/\bTwitter\/\d/i.test(cleanUa)) {
+      return { url: 'app://x-client', type: 'app' };
+    }
   }
 
-  return false;
+  return null;
+}
+
+export function isFromTwitterTraffic(ua, referer) {
+  return Boolean(extractTwitterSourceInfo(ua, referer));
 }
 
 const KNOWN_BOT_UA_RE =
@@ -646,7 +675,7 @@ export function createWorkerHandler(testOptions = {}) {
     const key = cfg.primaryDomainsList.join(',') + '|' + String(cfg.reset2faFlag);
     if (bootstrappedFor === key) return;
 
-    // 幂等兼容已有 D1 数据库，自动补齐新增列
+    // 幂等兼容已有 D1 数据库，自动补齐新增列与推特来源统计表
     const linkCols = await db.prepare('PRAGMA table_info(links)').all();
     const colNames = new Set((linkCols.results || []).map((c) => String(c.name || '').toLowerCase()));
     if (colNames.size > 0 && !colNames.has('non_twitter_url')) {
@@ -656,6 +685,22 @@ export function createWorkerHandler(testOptions = {}) {
         if (!/duplicate column/i.test(String(err && err.message))) throw err;
       }
     }
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS link_twitter_sources (
+          domain TEXT NOT NULL DEFAULT '*',
+          slug TEXT NOT NULL,
+          source_url TEXT NOT NULL,
+          source_type TEXT NOT NULL DEFAULT 'x_page',
+          clicks INTEGER NOT NULL DEFAULT 0,
+          last_accessed_at TEXT,
+          PRIMARY KEY (domain, slug, source_url)
+        ) WITHOUT ROWID`
+      )
+      .run();
+    await db
+      .prepare('CREATE INDEX IF NOT EXISTS idx_link_twitter_sources_clicks ON link_twitter_sources(clicks DESC)')
+      .run();
 
     if (cfg.primaryDomainsList.length > 0) {
       const now = new Date().toISOString();
@@ -1363,20 +1408,38 @@ export function createWorkerHandler(testOptions = {}) {
     return `sl_session=; Path=${adminPath}; Max-Age=0; HttpOnly; SameSite=Strict${sec}`;
   }
 
-  async function recordUniqueIpClick(db, domain, slug, clientIp) {
+  async function recordUniqueIpClick(db, domain, slug, clientIp, userAgent = '', referer = '') {
     try {
       const ipHash = await hashClickIp(db, clientIp);
       const ins = await db
         .prepare('INSERT OR IGNORE INTO link_click_ips (domain, slug, ip_hash) VALUES (?, ?, ?)')
         .bind(domain, slug, ipHash)
         .run();
-      // 极致省 D1 写入优化：仅在确认为新独立 IP 时才执行 UPDATE links，重复 IP 0 写入！
+      // 极致省 D1 写入优化：仅在确认为新独立 IP 时才执行 UPDATE links 及来源统计写入，重复 IP 0 写入
       const added = Number(ins && ins.meta && ins.meta.changes) || 0;
       if (added > 0) {
-        await db
-          .prepare('UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE domain = ? AND slug = ?')
-          .bind(new Date().toISOString(), domain, slug)
-          .run();
+        const nowIso = new Date().toISOString();
+        const stmts = [
+          db
+            .prepare('UPDATE links SET clicks = clicks + 1, last_accessed_at = ? WHERE domain = ? AND slug = ?')
+            .bind(nowIso, domain, slug),
+        ];
+        const twitterSrc = extractTwitterSourceInfo(userAgent, referer);
+        if (twitterSrc) {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO link_twitter_sources (domain, slug, source_url, source_type, clicks, last_accessed_at)
+                 VALUES (?, ?, ?, ?, 1, ?)
+                 ON CONFLICT(domain, slug, source_url) DO UPDATE SET
+                   source_type = excluded.source_type,
+                   clicks = link_twitter_sources.clicks + 1,
+                   last_accessed_at = excluded.last_accessed_at`
+              )
+              .bind(domain, slug, twitterSrc.url, twitterSrc.type, nowIso)
+          );
+        }
+        await db.batch(stmts);
       }
     } catch (err) {
       console.error('Failed to record unique click:', err);
@@ -1433,9 +1496,10 @@ export function createWorkerHandler(testOptions = {}) {
 
   async function collectLocalUsageMetrics(db, cfg) {
     const nowMs = Date.now();
-    const [linksRes, clickIpsRow, domainsRow, auditRow, sessRow, patrolIntervalSec] = await Promise.all([
+    const [linksRes, clickIpsRow, twitterSrcRow, domainsRow, auditRow, sessRow, patrolIntervalSec] = await Promise.all([
       db.prepare('SELECT url, targets_json, enabled FROM links').all(),
       db.prepare('SELECT COUNT(*) AS cnt FROM link_click_ips').first(),
+      db.prepare('SELECT COUNT(*) AS cnt FROM link_twitter_sources').first(),
       db.prepare('SELECT COUNT(*) AS cnt FROM custom_domains').first(),
       db.prepare('SELECT COUNT(*) AS cnt FROM audit_logs').first(),
       db.prepare('SELECT COUNT(*) AS cnt FROM sessions WHERE expires_at > ?').bind(nowMs).first(),
@@ -1489,6 +1553,7 @@ export function createWorkerHandler(testOptions = {}) {
         multiTargetLinks,
         multiEnabledLinks,
         clickIps: Number(clickIpsRow && clickIpsRow.cnt) || 0,
+        twitterSources: Number(twitterSrcRow && twitterSrcRow.cnt) || 0,
         domains: Number(domainsRow && domainsRow.cnt) || 0,
         auditLogs: Number(auditRow && auditRow.cnt) || 0,
         activeSessions: Number(sessRow && sessRow.cnt) || 0,
@@ -1742,7 +1807,7 @@ export function createWorkerHandler(testOptions = {}) {
         const mat = await ensurePasswordMaterial(cfg);
         const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
-        const [linksRes, domains, failedRow, sessRow, lastPatrolRow, patrolIntervalSec] = await Promise.all([
+        const [linksRes, domains, failedRow, sessRow, lastPatrolRow, patrolIntervalSec, twSrcCountRes] = await Promise.all([
           db
             .prepare(
               'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC'
@@ -1759,9 +1824,26 @@ export function createWorkerHandler(testOptions = {}) {
             .first(),
           db.prepare("SELECT value FROM settings WHERE key = 'last_patrol_at'").first(),
           getConfiguredPatrolIntervalSec(db, cfg),
+          db
+            .prepare('SELECT domain, slug, SUM(clicks) AS total_clicks, COUNT(*) AS source_count FROM link_twitter_sources GROUP BY domain, slug')
+            .all(),
         ]);
 
-        const links = (linksRes.results || []).map(normalizeRow);
+        const twStatsMap = new Map();
+        for (const r of twSrcCountRes.results || []) {
+          twStatsMap.set(`${r.domain}::${r.slug}`, {
+            sourceCount: Number(r.source_count) || 0,
+            twitterClicks: Number(r.total_clicks) || 0,
+          });
+        }
+
+        const links = (linksRes.results || []).map((row) => {
+          const item = normalizeRow(row);
+          const tw = twStatsMap.get(`${item.domain}::${item.slug}`);
+          item.twitter_source_count = tw ? tw.sourceCount : 0;
+          item.twitter_clicks = tw ? tw.twitterClicks : 0;
+          return item;
+        });
         let totalClicks = 0;
         let activeCount = 0;
         let lockedCount = 0;
@@ -2217,6 +2299,187 @@ export function createWorkerHandler(testOptions = {}) {
         });
       }
 
+      if (subPath === '/stats/twitter-sources' && method === 'GET') {
+        const sp = reqCtx.url.searchParams;
+        const rawDomain = stripInvisibleChars(sp.get('domain') || 'all');
+        const rawSlug = stripInvisibleChars(sp.get('slug') || '');
+        const groupMode = sp.get('group') === 'source' ? 'source' : 'route';
+        const sortMode = sp.get('sort') === 'recent_desc'
+          ? 'recent_desc'
+          : sp.get('sort') === 'clicks_asc'
+            ? 'clicks_asc'
+            : 'clicks_desc';
+        const rawKeyword = stripInvisibleChars(sp.get('q') || '').trim().toLowerCase();
+        const limit = Math.min(500, Math.max(1, Number(sp.get('limit')) || 200));
+
+        let filterDomain = null;
+        if (rawDomain && rawDomain !== 'all') {
+          const dc = normalizeAndValidateDomain(rawDomain, { allowWildcard: true });
+          if (!dc.ok) return jsonResponse({ error: dc.error }, 400);
+          filterDomain = dc.domain;
+        }
+        let filterSlug = null;
+        if (rawSlug && rawSlug !== 'all') {
+          filterSlug = rawSlug === '/' ? '@' : rawSlug.replace(/^\/+|\/+$/g, '');
+        }
+
+        const whereParts = [];
+        const params = [];
+        if (filterDomain !== null) {
+          whereParts.push('domain = ?');
+          params.push(filterDomain);
+        }
+        if (filterSlug !== null) {
+          whereParts.push('slug = ?');
+          params.push(filterSlug);
+        }
+        const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+
+        const [rowsRes, routesRes] = await Promise.all([
+          db
+            .prepare(
+              `SELECT domain, slug, source_url, source_type, clicks, last_accessed_at
+               FROM link_twitter_sources ${whereSql}`
+            )
+            .bind(...params)
+            .all(),
+          db
+            .prepare(
+              'SELECT domain, slug, note FROM links ORDER BY created_at DESC'
+            )
+            .all(),
+        ]);
+
+        const rawRows = (rowsRes.results || []).filter((r) => {
+          if (!rawKeyword) return true;
+          const pathText = `${r.domain === '*' ? '' : r.domain}/${r.slug === '@' ? '' : r.slug}`.toLowerCase();
+          return (
+            String(r.source_url || '').toLowerCase().includes(rawKeyword) ||
+            String(r.slug || '').toLowerCase().includes(rawKeyword) ||
+            String(r.domain || '').toLowerCase().includes(rawKeyword) ||
+            pathText.includes(rawKeyword)
+          );
+        });
+
+        let totalClicks = 0;
+        const distinctSources = new Set();
+        const distinctRoutes = new Set();
+        for (const r of rawRows) {
+          totalClicks += Number(r.clicks) || 0;
+          distinctSources.add(String(r.source_url));
+          distinctRoutes.add(`${r.domain}::${r.slug}`);
+        }
+
+        let items = [];
+        if (groupMode === 'source') {
+          const grouped = new Map();
+          for (const r of rawRows) {
+            const key = String(r.source_url);
+            const clicks = Number(r.clicks) || 0;
+            const ts = r.last_accessed_at ? String(r.last_accessed_at) : null;
+            const routeKey = `${r.domain}::${r.slug}`;
+            let entry = grouped.get(key);
+            if (!entry) {
+              entry = {
+                source_url: key,
+                source_type: String(r.source_type || 'x_page'),
+                clicks: 0,
+                route_count: 0,
+                last_accessed_at: ts,
+                _routes: new Set(),
+              };
+              grouped.set(key, entry);
+            }
+            entry.clicks += clicks;
+            entry._routes.add(routeKey);
+            entry.route_count = entry._routes.size;
+            if (ts && (!entry.last_accessed_at || ts > entry.last_accessed_at)) {
+              entry.last_accessed_at = ts;
+            }
+          }
+          items = Array.from(grouped.values()).map(({ _routes, ...rest }) => ({
+            ...rest,
+            share: totalClicks > 0 ? Number(((rest.clicks / totalClicks) * 100).toFixed(2)) : 0,
+          }));
+        } else {
+          items = rawRows.map((r) => {
+            const clicks = Number(r.clicks) || 0;
+            return {
+              domain: String(r.domain || '*'),
+              slug: String(r.slug),
+              source_url: String(r.source_url),
+              source_type: String(r.source_type || 'x_page'),
+              clicks,
+              share: totalClicks > 0 ? Number(((clicks / totalClicks) * 100).toFixed(2)) : 0,
+              last_accessed_at: r.last_accessed_at ? String(r.last_accessed_at) : null,
+            };
+          });
+        }
+
+        items.sort((a, b) => {
+          if (sortMode === 'recent_desc') {
+            const ta = a.last_accessed_at ? Date.parse(a.last_accessed_at) || 0 : 0;
+            const tb = b.last_accessed_at ? Date.parse(b.last_accessed_at) || 0 : 0;
+            if (tb !== ta) return tb - ta;
+            return b.clicks - a.clicks;
+          }
+          if (sortMode === 'clicks_asc') {
+            if (a.clicks !== b.clicks) return a.clicks - b.clicks;
+            return String(b.last_accessed_at || '').localeCompare(String(a.last_accessed_at || ''));
+          }
+          if (b.clicks !== a.clicks) return b.clicks - a.clicks;
+          return String(b.last_accessed_at || '').localeCompare(String(a.last_accessed_at || ''));
+        });
+
+        const totalMatchedItems = items.length;
+        items = items.slice(0, limit);
+
+        const availableRoutes = (routesRes.results || []).map((r) => ({
+          domain: String(r.domain || '*'),
+          slug: String(r.slug),
+          note: r.note ? String(r.note) : '',
+        }));
+
+        return jsonResponse({
+          group: groupMode,
+          sort: sortMode,
+          summary: {
+            totalClicks,
+            totalSources: distinctSources.size,
+            totalRoutes: distinctRoutes.size,
+            totalMatchedItems,
+          },
+          items,
+          availableRoutes,
+        });
+      }
+
+      if (subPath === '/stats/twitter-sources' && method === 'DELETE') {
+        const body = await readJsonBody(request, MAX_LOGIN_BODY_BYTES);
+        if (body && body.clear_all) {
+          await db.prepare('DELETE FROM link_twitter_sources').run();
+          await writeAudit(db, 'TWITTER_STATS_CLEAR', 'all', '清空全部推特来源统计记录', reqCtx);
+          return jsonResponse({ ok: true, cleared: 'all' });
+        }
+        const dc = normalizeAndValidateDomain(body && body.domain, { allowWildcard: true });
+        if (!dc.ok) return jsonResponse({ error: dc.error }, 400);
+        const rawSlug = stripInvisibleChars((body && body.slug) || '');
+        const targetSlug = rawSlug === '/' ? '@' : rawSlug.replace(/^\/+|\/+$/g, '');
+        if (!targetSlug) return jsonResponse({ error: '请指定要清空统计的路径' }, 400);
+        await db
+          .prepare('DELETE FROM link_twitter_sources WHERE domain = ? AND slug = ?')
+          .bind(dc.domain, targetSlug)
+          .run();
+        await writeAudit(
+          db,
+          'TWITTER_STATS_CLEAR',
+          formatAuditRouteTarget(dc.domain, targetSlug),
+          '清空该路径下的推特来源统计记录',
+          reqCtx
+        );
+        return jsonResponse({ ok: true, cleared: formatAuditRouteTarget(dc.domain, targetSlug) });
+      }
+
       if (subPath === '/security/logs' && method === 'GET') {
         const logsRes = await db
           .prepare('SELECT id, action, target, detail, ip, ua, created_at FROM audit_logs ORDER BY id DESC LIMIT 100')
@@ -2547,14 +2810,20 @@ export function createWorkerHandler(testOptions = {}) {
           if (resetClicks) {
             batchStmts.push(
               db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?').bind(existing.domain, existing.slug),
-              db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?').bind(newDomainCheck.domain, newCheck.slug)
+              db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?').bind(newDomainCheck.domain, newCheck.slug),
+              db.prepare('DELETE FROM link_twitter_sources WHERE domain = ? AND slug = ?').bind(existing.domain, existing.slug),
+              db.prepare('DELETE FROM link_twitter_sources WHERE domain = ? AND slug = ?').bind(newDomainCheck.domain, newCheck.slug)
             );
           } else {
             batchStmts.push(
               db
                 .prepare('UPDATE OR IGNORE link_click_ips SET domain = ?, slug = ? WHERE domain = ? AND slug = ?')
                 .bind(newDomainCheck.domain, newCheck.slug, existing.domain, existing.slug),
-              db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?').bind(existing.domain, existing.slug)
+              db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?').bind(existing.domain, existing.slug),
+              db
+                .prepare('UPDATE OR IGNORE link_twitter_sources SET domain = ?, slug = ? WHERE domain = ? AND slug = ?')
+                .bind(newDomainCheck.domain, newCheck.slug, existing.domain, existing.slug),
+              db.prepare('DELETE FROM link_twitter_sources WHERE domain = ? AND slug = ?').bind(existing.domain, existing.slug)
             );
           }
           await db.batch(batchStmts);
@@ -2586,7 +2855,8 @@ export function createWorkerHandler(testOptions = {}) {
           ];
           if (resetClicks) {
             batchStmts.push(
-              db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?').bind(newDomainCheck.domain, newCheck.slug)
+              db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?').bind(newDomainCheck.domain, newCheck.slug),
+              db.prepare('DELETE FROM link_twitter_sources WHERE domain = ? AND slug = ?').bind(newDomainCheck.domain, newCheck.slug)
             );
           }
           await db.batch(batchStmts);
@@ -2716,6 +2986,7 @@ export function createWorkerHandler(testOptions = {}) {
         await db.batch([
           db.prepare('DELETE FROM links WHERE domain = ? AND slug = ?').bind(dc.domain, targetSlug),
           db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?').bind(dc.domain, targetSlug),
+          db.prepare('DELETE FROM link_twitter_sources WHERE domain = ? AND slug = ?').bind(dc.domain, targetSlug),
         ]);
         if (existing) {
           await writeAudit(
@@ -2994,9 +3265,10 @@ export function createWorkerHandler(testOptions = {}) {
         });
       }
 
+      const refererHeader = request.headers.get('referer') || '';
+
       // 0.5 按来源分流：若配置了非 X / Twitter 来源跳转地址，直接打开或非推特来源访问时 302 分流且不计入点击数（0 写库）
       if (link.non_twitter_url) {
-        const refererHeader = request.headers.get('referer') || '';
         if (!isFromTwitterTraffic(userAgent, refererHeader)) {
           const fallbackTarget = mergeIncomingQuery(link.non_twitter_url, url.searchParams);
           let safeFallbackLocation = fallbackTarget;
@@ -3021,7 +3293,7 @@ export function createWorkerHandler(testOptions = {}) {
       const scheduleClick = () => {
         if (method !== 'GET') return;
         if (isAutomatedBot(userAgent, request)) return;
-        const p = recordUniqueIpClick(db, link.domain, link.slug, clientIp);
+        const p = recordUniqueIpClick(db, link.domain, link.slug, clientIp, userAgent, refererHeader);
         if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
       };
 

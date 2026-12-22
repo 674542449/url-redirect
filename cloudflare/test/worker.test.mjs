@@ -11,6 +11,7 @@ import {
   verifyTotpToken,
   probeUrlHealth,
   isFromTwitterTraffic,
+  extractTwitterSourceInfo,
 } from '../src/worker.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1072,6 +1073,199 @@ test('CF Workers 资源用量监控 (/api/usage 与 GraphQL 60s 缓存) 及 Cron
     ).json();
     assert.equal(usageAfterClear.analytics.configured, false);
     assert.equal(usageAfterClear.analytics.source, 'none');
+  } finally {
+    db.close();
+  }
+});
+
+test('CF Workers 推特来源帖子链接统计与排序：多路径多帖子排行、跨路径汇总、去重 0 重复写库与清空联动', async () => {
+  const realUa =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1';
+
+  // 1. 单元测试 extractTwitterSourceInfo 归一化提取规则
+  assert.deepEqual(extractTwitterSourceInfo(realUa, 'https://twitter.com/AliceDev/status/1890001?s=20&t=xyz'), {
+    url: 'https://x.com/alicedev/status/1890001',
+    type: 'post',
+  });
+  assert.deepEqual(extractTwitterSourceInfo(realUa, 'https://mobile.x.com/i/web/status/1890002/photo/1'), {
+    url: 'https://x.com/i/web/status/1890002',
+    type: 'post',
+  });
+  assert.deepEqual(extractTwitterSourceInfo(realUa, 'https://t.co/AbCdEf99'), {
+    url: 'https://t.co/AbCdEf99',
+    type: 'tco_link',
+  });
+  assert.deepEqual(extractTwitterSourceInfo(realUa, 'https://t.co/'), {
+    url: 'https://t.co/',
+    type: 'tco_origin',
+  });
+  assert.deepEqual(extractTwitterSourceInfo(realUa, 'android-app://com.twitter.android/'), {
+    url: 'android-app://com.twitter.android/',
+    type: 'app',
+  });
+  assert.deepEqual(extractTwitterSourceInfo('Mozilla/5.0 (iPhone) Twitter for iPhone', ''), {
+    url: 'app://twitter-ios',
+    type: 'app',
+  });
+  assert.equal(extractTwitterSourceInfo('Twitterbot/1.0', 'https://x.com/alice/status/1'), null);
+  assert.equal(extractTwitterSourceInfo(realUa, 'https://www.google.com/'), null);
+
+  const db = createMockD1();
+  const worker = createWorkerHandler({ pbkdf2Iterations: 1000 });
+  const env = { DB: db, ADMIN_PASSWORD: 'StrongCfPassword#2026!', ADMIN_PATH: '/admin' };
+  const baseHeaders = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+    'CF-Connecting-IP': '203.0.113.90',
+  };
+
+  try {
+    const login = await callWorker(worker, env, 'https://go.example.com/admin/api/login', {
+      method: 'POST',
+      headers: baseHeaders,
+      body: JSON.stringify({ password: 'StrongCfPassword#2026!' }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...baseHeaders, Cookie: cookie };
+
+    // 创建两条不同路径 /p1 与 /p2
+    await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ domain: '*', slug: 'p1', url: 'https://dest.example.org/p1', note: '活动1' }),
+    });
+    await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ domain: '*', slug: 'p2', url: 'https://dest.example.org/p2', note: '活动2' }),
+    });
+
+    // /p1：帖子 A 被 3 个独立 IP 点击（且带不同域名/大小写/query，应自动归一为同一帖子），帖子 B 被 1 个 IP 点击
+    const p1Visits = [
+      { ip: '198.51.100.1', ref: 'https://x.com/UserA/status/1001?s=20' },
+      { ip: '198.51.100.2', ref: 'https://twitter.com/usera/status/1001' },
+      { ip: '198.51.100.3', ref: 'https://mobile.x.com/UserA/status/1001/' },
+      { ip: '198.51.100.4', ref: 'https://x.com/userb/status/2002' },
+    ];
+    for (const v of p1Visits) {
+      const r = await callWorker(worker, env, 'https://go.example.com/p1', {
+        headers: { 'User-Agent': realUa, Referer: v.ref, 'CF-Connecting-IP': v.ip },
+      });
+      assert.equal(r.status, 302);
+    }
+
+    // 重复 IP 再点 /p1 -> 0 写库、来源点击不重复增加
+    const rowsBeforeRepeat = db.metrics.rowsWritten;
+    await callWorker(worker, env, 'https://go.example.com/p1', {
+      headers: { 'User-Agent': realUa, Referer: 'https://x.com/usera/status/1001', 'CF-Connecting-IP': '198.51.100.1' },
+    });
+    assert.equal(db.metrics.rowsWritten, rowsBeforeRepeat, '重复 IP 访问不得增加来源统计写库');
+
+    // /p2：帖子 B 被 2 个独立 IP 点击，t.co 短链被 1 个 IP 点击，Google 来源不计入推特来源统计
+    const p2Visits = [
+      { ip: '198.51.100.11', ref: 'https://x.com/userb/status/2002' },
+      { ip: '198.51.100.12', ref: 'https://twitter.com/UserB/status/2002?t=abc' },
+      { ip: '198.51.100.13', ref: 'https://t.co/ShortX99' },
+      { ip: '198.51.100.14', ref: 'https://www.google.com/' },
+    ];
+    for (const v of p2Visits) {
+      const r = await callWorker(worker, env, 'https://go.example.com/p2', {
+        headers: { 'User-Agent': realUa, Referer: v.ref, 'CF-Connecting-IP': v.ip },
+      });
+      assert.equal(r.status, 302);
+    }
+
+    // 2. 验证 GET /links 返回每条路径的 twitter_source_count 与 twitter_clicks
+    const linksData = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.90' },
+      })
+    ).json();
+    const p1Row = linksData.links.find((l) => l.slug === 'p1');
+    const p2Row = linksData.links.find((l) => l.slug === 'p2');
+    assert.equal(p1Row.twitter_source_count, 2);
+    assert.equal(p1Row.twitter_clicks, 4);
+    assert.equal(p2Row.twitter_source_count, 2);
+    assert.equal(p2Row.twitter_clicks, 3);
+    assert.equal(p2Row.clicks, 4, '总独立点击含 Google 来源，但推特来源统计仅计推特访问');
+
+    // 3. 验证按路径与来源排行 (group=route, sort=clicks_desc)
+    const byRoute = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/stats/twitter-sources?group=route&sort=clicks_desc', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.90' },
+      })
+    ).json();
+    assert.equal(byRoute.summary.totalClicks, 7);
+    assert.equal(byRoute.summary.totalSources, 3);
+    assert.equal(byRoute.summary.totalRoutes, 2);
+    assert.equal(byRoute.items[0].slug, 'p1');
+    assert.equal(byRoute.items[0].source_url, 'https://x.com/usera/status/1001');
+    assert.equal(byRoute.items[0].clicks, 3);
+    assert.equal(byRoute.items[1].slug, 'p2');
+    assert.equal(byRoute.items[1].source_url, 'https://x.com/userb/status/2002');
+    assert.equal(byRoute.items[1].clicks, 2);
+
+    // 4. 验证按单一路径筛选 (?domain=*&slug=p2)
+    const onlyP2 = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/stats/twitter-sources?domain=*&slug=p2', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.90' },
+      })
+    ).json();
+    assert.equal(onlyP2.summary.totalClicks, 3);
+    assert.equal(onlyP2.items.length, 2);
+    assert.equal(onlyP2.items[0].source_url, 'https://x.com/userb/status/2002');
+    assert.equal(onlyP2.items[1].source_url, 'https://t.co/ShortX99');
+    assert.equal(onlyP2.items[1].source_type, 'tco_link');
+
+    // 5. 验证按来源链接跨路径汇总 (group=source)：帖子 B 在 p1(1) + p2(2) 合计 3 次且 route_count=2
+    const bySource = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/stats/twitter-sources?group=source&sort=clicks_desc', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.90' },
+      })
+    ).json();
+    assert.equal(bySource.items.length, 3);
+    const mergedPostB = bySource.items.find((i) => i.source_url === 'https://x.com/userb/status/2002');
+    assert.equal(mergedPostB.clicks, 3);
+    assert.equal(mergedPostB.route_count, 2);
+
+    // 6. 验证路径重命名联动保留统计、以及清空单路径统计
+    await callWorker(worker, env, 'https://go.example.com/admin/api/links', {
+      method: 'PUT',
+      headers: authed,
+      body: JSON.stringify({ old_domain: '*', old_slug: 'p1', domain: '*', slug: 'p1-new', url: 'https://dest.example.org/p1' }),
+    });
+    const afterRename = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/stats/twitter-sources?domain=*&slug=p1-new', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.90' },
+      })
+    ).json();
+    assert.equal(afterRename.summary.totalClicks, 4, '重命名路径后应保留原有推特来源统计');
+
+    await callWorker(worker, env, 'https://go.example.com/admin/api/stats/twitter-sources', {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ domain: '*', slug: 'p1-new' }),
+    });
+    const afterClearOne = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/stats/twitter-sources', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.90' },
+      })
+    ).json();
+    assert.equal(afterClearOne.summary.totalClicks, 3, '清空单路径统计后仅保留其余路径统计');
+
+    await callWorker(worker, env, 'https://go.example.com/admin/api/stats/twitter-sources', {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ clear_all: true }),
+    });
+    const afterClearAll = await (
+      await callWorker(worker, env, 'https://go.example.com/admin/api/stats/twitter-sources', {
+        headers: { Cookie: cookie, 'CF-Connecting-IP': '203.0.113.90' },
+      })
+    ).json();
+    assert.equal(afterClearAll.summary.totalClicks, 0);
+    assert.equal(afterClearAll.items.length, 0);
   } finally {
     db.close();
   }

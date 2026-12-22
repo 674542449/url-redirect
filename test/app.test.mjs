@@ -956,3 +956,83 @@ test('按访问来源分流（Docker 版）：直接/非推特来源跳兜底地
     await srv.close();
   }
 });
+
+test('推特来源帖子链接统计与排序（Docker 版）：多路径排行、按来源汇总与清空统计', async () => {
+  const srv = await startTestServer({ primaryDomains: 'x.example.com' });
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'ShortLinkAdmin',
+  };
+  const realUa =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1';
+
+  try {
+    const login = await fetch(`${srv.baseUrl}/admin/api/login`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ password: 'StrongPassword#2026!' }),
+    });
+    const cookie = (login.headers.get('set-cookie') || '').split(';')[0];
+    const authed = { ...headers, Cookie: cookie };
+
+    await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ slug: 'a1', url: 'https://target.example.org/a1' }),
+    });
+    await fetch(`${srv.baseUrl}/admin/api/links`, {
+      method: 'POST',
+      headers: authed,
+      body: JSON.stringify({ slug: 'a2', url: 'https://target.example.org/a2' }),
+    });
+
+    // /a1: 帖子 111 被 2 个 IP 点击；/a2: 帖子 111 被 1 个 IP 点击，t.co 短链被 1 个 IP 点击
+    for (const [slug, ip, ref] of [
+      ['a1', '203.0.113.101', 'https://x.com/AuthorX/status/111?s=20'],
+      ['a1', '203.0.113.102', 'https://twitter.com/authorx/status/111'],
+      ['a1', '203.0.113.101', 'https://x.com/authorx/status/111'], // 重复 IP 不重复计
+      ['a2', '203.0.113.103', 'https://x.com/authorx/status/111'],
+      ['a2', '203.0.113.104', 'https://t.co/DemoPost9'],
+    ]) {
+      const r = await fetch(`${srv.baseUrl}/${slug}`, {
+        redirect: 'manual',
+        headers: { 'User-Agent': realUa, Referer: ref, 'X-Real-IP': ip },
+      });
+      assert.equal(r.status, 302);
+    }
+
+    const byRoute = await (
+      await fetch(`${srv.baseUrl}/admin/api/stats/twitter-sources?group=route&sort=clicks_desc`, {
+        headers: { Cookie: cookie },
+      })
+    ).json();
+    assert.equal(byRoute.summary.totalClicks, 4);
+    assert.equal(byRoute.items[0].slug, 'a1');
+    assert.equal(byRoute.items[0].source_url, 'https://x.com/authorx/status/111');
+    assert.equal(byRoute.items[0].clicks, 2);
+
+    const bySource = await (
+      await fetch(`${srv.baseUrl}/admin/api/stats/twitter-sources?group=source&sort=clicks_desc`, {
+        headers: { Cookie: cookie },
+      })
+    ).json();
+    assert.equal(bySource.items[0].source_url, 'https://x.com/authorx/status/111');
+    assert.equal(bySource.items[0].clicks, 3);
+    assert.equal(bySource.items[0].route_count, 2);
+
+    const delRes = await fetch(`${srv.baseUrl}/admin/api/stats/twitter-sources`, {
+      method: 'DELETE',
+      headers: authed,
+      body: JSON.stringify({ clear_all: true }),
+    });
+    assert.equal(delRes.status, 200);
+    const afterDel = await (
+      await fetch(`${srv.baseUrl}/admin/api/stats/twitter-sources`, {
+        headers: { Cookie: cookie },
+      })
+    ).json();
+    assert.equal(afterDel.summary.totalClicks, 0);
+  } finally {
+    await srv.close();
+  }
+});

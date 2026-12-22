@@ -573,6 +573,18 @@ export function createApp(options = {}) {
       ip_hash TEXT NOT NULL,
       PRIMARY KEY (domain, slug, ip_hash)
     ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS link_twitter_sources (
+      domain TEXT NOT NULL DEFAULT '*',
+      slug TEXT NOT NULL,
+      source_url TEXT NOT NULL,
+      source_type TEXT NOT NULL DEFAULT 'x_page',
+      clicks INTEGER NOT NULL DEFAULT 0,
+      last_accessed_at TEXT,
+      PRIMARY KEY (domain, slug, source_url)
+    ) WITHOUT ROWID;
+
+    CREATE INDEX IF NOT EXISTS idx_link_twitter_sources_clicks ON link_twitter_sources(clicks DESC);
   `);
 
   // 平滑迁移旧版数据库表结构（先补齐早期版本可能缺失的列，再原子迁移至多域名复合主键）
@@ -684,6 +696,25 @@ export function createApp(options = {}) {
     clearClickIpsByKey: db.prepare('DELETE FROM link_click_ips WHERE domain = ? AND slug = ?'),
     renameClickIpsKey: db.prepare(
       'UPDATE OR IGNORE link_click_ips SET domain = ?, slug = ? WHERE domain = ? AND slug = ?'
+    ),
+    upsertTwitterSource: db.prepare(`
+      INSERT INTO link_twitter_sources (domain, slug, source_url, source_type, clicks, last_accessed_at)
+      VALUES (?, ?, ?, ?, 1, ?)
+      ON CONFLICT(domain, slug, source_url) DO UPDATE SET
+        source_type = excluded.source_type,
+        clicks = link_twitter_sources.clicks + 1,
+        last_accessed_at = excluded.last_accessed_at
+    `),
+    groupTwitterSourceStats: db.prepare(
+      'SELECT domain, slug, SUM(clicks) AS total_clicks, COUNT(*) AS source_count FROM link_twitter_sources GROUP BY domain, slug'
+    ),
+    listAllTwitterSources: db.prepare(
+      'SELECT domain, slug, source_url, source_type, clicks, last_accessed_at FROM link_twitter_sources'
+    ),
+    clearTwitterSourcesAll: db.prepare('DELETE FROM link_twitter_sources'),
+    clearTwitterSourcesByKey: db.prepare('DELETE FROM link_twitter_sources WHERE domain = ? AND slug = ?'),
+    renameTwitterSourcesKey: db.prepare(
+      'UPDATE OR IGNORE link_twitter_sources SET domain = ?, slug = ? WHERE domain = ? AND slug = ?'
     ),
     listAll: db.prepare(
       'SELECT domain, slug, url, targets_json, status_code, clicks, note, enabled, locked, smart_route, wechat_tip, twitter_bot_url, non_twitter_url, created_at, updated_at, last_accessed_at FROM links ORDER BY created_at DESC, rowid DESC'
@@ -1832,7 +1863,20 @@ export function createApp(options = {}) {
 
       // 查询全部短链接 + 健康巡检与安全态势汇总 + 自定义域名列表
       if (subPath === '/links' && method === 'GET') {
-        const links = stmts.listAll.all().map(normalizeRow);
+        const twStatsMap = new Map();
+        for (const r of stmts.groupTwitterSourceStats.all()) {
+          twStatsMap.set(`${r.domain}::${r.slug}`, {
+            sourceCount: Number(r.source_count) || 0,
+            twitterClicks: Number(r.total_clicks) || 0,
+          });
+        }
+        const links = stmts.listAll.all().map((row) => {
+          const item = normalizeRow(row);
+          const tw = twStatsMap.get(`${item.domain}::${item.slug}`);
+          item.twitter_source_count = tw ? tw.sourceCount : 0;
+          item.twitter_clicks = tw ? tw.twitterClicks : 0;
+          return item;
+        });
         const domains = listNormalizedDomains();
         let totalClicks = 0;
         let activeCount = 0;
@@ -2017,6 +2061,160 @@ export function createApp(options = {}) {
           ctx
         );
         return sendJson(res, 200, { ok: true, intervalSec: normalizedSec });
+      }
+
+      // 推特来源帖子链接统计排行
+      if (subPath === '/stats/twitter-sources' && method === 'GET') {
+        const sp = ctx.parsedUrl.searchParams;
+        const rawDomain = stripInvisibleChars(sp.get('domain') || 'all');
+        const rawSlug = stripInvisibleChars(sp.get('slug') || '');
+        const groupMode = sp.get('group') === 'source' ? 'source' : 'route';
+        const sortMode =
+          sp.get('sort') === 'recent_desc'
+            ? 'recent_desc'
+            : sp.get('sort') === 'clicks_asc'
+              ? 'clicks_asc'
+              : 'clicks_desc';
+        const rawKeyword = stripInvisibleChars(sp.get('q') || '').trim().toLowerCase();
+        const limit = Math.min(500, Math.max(1, Number(sp.get('limit')) || 200));
+
+        let filterDomain = null;
+        if (rawDomain && rawDomain !== 'all') {
+          const dc = normalizeAndValidateDomain(rawDomain, { allowWildcard: true });
+          if (!dc.ok) return sendJson(res, 400, { error: dc.error });
+          filterDomain = dc.domain;
+        }
+        let filterSlug = null;
+        if (rawSlug && rawSlug !== 'all') {
+          filterSlug = rawSlug === '/' ? '@' : rawSlug.replace(/^\/+|\/+$/g, '');
+        }
+
+        const rawRows = stmts.listAllTwitterSources.all().filter((r) => {
+          if (filterDomain !== null && String(r.domain || '*') !== filterDomain) return false;
+          if (filterSlug !== null && String(r.slug) !== filterSlug) return false;
+          if (!rawKeyword) return true;
+          const pathText = `${r.domain === '*' ? '' : r.domain}/${r.slug === '@' ? '' : r.slug}`.toLowerCase();
+          return (
+            String(r.source_url || '').toLowerCase().includes(rawKeyword) ||
+            String(r.slug || '').toLowerCase().includes(rawKeyword) ||
+            String(r.domain || '').toLowerCase().includes(rawKeyword) ||
+            pathText.includes(rawKeyword)
+          );
+        });
+
+        let totalClicks = 0;
+        const distinctSources = new Set();
+        const distinctRoutes = new Set();
+        for (const r of rawRows) {
+          totalClicks += Number(r.clicks) || 0;
+          distinctSources.add(String(r.source_url));
+          distinctRoutes.add(`${r.domain}::${r.slug}`);
+        }
+
+        let items = [];
+        if (groupMode === 'source') {
+          const grouped = new Map();
+          for (const r of rawRows) {
+            const key = String(r.source_url);
+            const clicks = Number(r.clicks) || 0;
+            const ts = r.last_accessed_at ? String(r.last_accessed_at) : null;
+            const routeKey = `${r.domain}::${r.slug}`;
+            let entry = grouped.get(key);
+            if (!entry) {
+              entry = {
+                source_url: key,
+                source_type: String(r.source_type || 'x_page'),
+                clicks: 0,
+                route_count: 0,
+                last_accessed_at: ts,
+                _routes: new Set(),
+              };
+              grouped.set(key, entry);
+            }
+            entry.clicks += clicks;
+            entry._routes.add(routeKey);
+            entry.route_count = entry._routes.size;
+            if (ts && (!entry.last_accessed_at || ts > entry.last_accessed_at)) {
+              entry.last_accessed_at = ts;
+            }
+          }
+          items = Array.from(grouped.values()).map(({ _routes, ...rest }) => ({
+            ...rest,
+            share: totalClicks > 0 ? Number(((rest.clicks / totalClicks) * 100).toFixed(2)) : 0,
+          }));
+        } else {
+          items = rawRows.map((r) => {
+            const clicks = Number(r.clicks) || 0;
+            return {
+              domain: String(r.domain || '*'),
+              slug: String(r.slug),
+              source_url: String(r.source_url),
+              source_type: String(r.source_type || 'x_page'),
+              clicks,
+              share: totalClicks > 0 ? Number(((clicks / totalClicks) * 100).toFixed(2)) : 0,
+              last_accessed_at: r.last_accessed_at ? String(r.last_accessed_at) : null,
+            };
+          });
+        }
+
+        items.sort((a, b) => {
+          if (sortMode === 'recent_desc') {
+            const ta = a.last_accessed_at ? Date.parse(a.last_accessed_at) || 0 : 0;
+            const tb = b.last_accessed_at ? Date.parse(b.last_accessed_at) || 0 : 0;
+            if (tb !== ta) return tb - ta;
+            return b.clicks - a.clicks;
+          }
+          if (sortMode === 'clicks_asc') {
+            if (a.clicks !== b.clicks) return a.clicks - b.clicks;
+            return String(b.last_accessed_at || '').localeCompare(String(a.last_accessed_at || ''));
+          }
+          if (b.clicks !== a.clicks) return b.clicks - a.clicks;
+          return String(b.last_accessed_at || '').localeCompare(String(a.last_accessed_at || ''));
+        });
+
+        const totalMatchedItems = items.length;
+        items = items.slice(0, limit);
+
+        const availableRoutes = stmts.listAll.all().map((r) => ({
+          domain: String(r.domain || '*'),
+          slug: String(r.slug),
+          note: r.note ? String(r.note) : '',
+        }));
+
+        return sendJson(res, 200, {
+          group: groupMode,
+          sort: sortMode,
+          summary: {
+            totalClicks,
+            totalSources: distinctSources.size,
+            totalRoutes: distinctRoutes.size,
+            totalMatchedItems,
+          },
+          items,
+          availableRoutes,
+        });
+      }
+
+      if (subPath === '/stats/twitter-sources' && method === 'DELETE') {
+        const body = await readJsonBody(req, MAX_LOGIN_BODY_BYTES);
+        if (body && body.clear_all) {
+          stmts.clearTwitterSourcesAll.run();
+          writeAudit('TWITTER_STATS_CLEAR', 'all', '清空全部推特来源统计记录', ctx);
+          return sendJson(res, 200, { ok: true, cleared: 'all' });
+        }
+        const dc = normalizeAndValidateDomain(body && body.domain, { allowWildcard: true });
+        if (!dc.ok) return sendJson(res, 400, { error: dc.error });
+        const rawSlug = stripInvisibleChars((body && body.slug) || '');
+        const targetSlug = rawSlug === '/' ? '@' : rawSlug.replace(/^\/+|\/+$/g, '');
+        if (!targetSlug) return sendJson(res, 400, { error: '请指定要清空统计的路径' });
+        stmts.clearTwitterSourcesByKey.run(dc.domain, targetSlug);
+        writeAudit(
+          'TWITTER_STATS_CLEAR',
+          formatAuditRouteTarget(dc.domain, targetSlug),
+          '清空该路径下的推特来源统计记录',
+          ctx
+        );
+        return sendJson(res, 200, { ok: true, cleared: formatAuditRouteTarget(dc.domain, targetSlug) });
       }
 
       // 安全中心：获取操作审计日志
@@ -2296,9 +2494,13 @@ export function createApp(options = {}) {
             if (resetClicks) {
               stmts.clearClickIpsByKey.run(existing.domain, existing.slug);
               stmts.clearClickIpsByKey.run(newDomainCheck.domain, newCheck.slug);
+              stmts.clearTwitterSourcesByKey.run(existing.domain, existing.slug);
+              stmts.clearTwitterSourcesByKey.run(newDomainCheck.domain, newCheck.slug);
             } else {
               stmts.renameClickIpsKey.run(newDomainCheck.domain, newCheck.slug, existing.domain, existing.slug);
               stmts.clearClickIpsByKey.run(existing.domain, existing.slug);
+              stmts.renameTwitterSourcesKey.run(newDomainCheck.domain, newCheck.slug, existing.domain, existing.slug);
+              stmts.clearTwitterSourcesByKey.run(existing.domain, existing.slug);
             }
             db.exec('COMMIT');
           } catch (txErr) {
@@ -2325,6 +2527,7 @@ export function createApp(options = {}) {
           );
           if (resetClicks) {
             stmts.clearClickIpsByKey.run(newDomainCheck.domain, newCheck.slug);
+            stmts.clearTwitterSourcesByKey.run(newDomainCheck.domain, newCheck.slug);
           }
         }
 
@@ -2430,6 +2633,7 @@ export function createApp(options = {}) {
 
         stmts.remove.run(domainCheck.domain, targetSlug);
         stmts.clearClickIpsByKey.run(domainCheck.domain, targetSlug);
+        stmts.clearTwitterSourcesByKey.run(domainCheck.domain, targetSlug);
         if (existing) {
           writeAudit(
             'LINK_DELETE',
@@ -3079,6 +3283,74 @@ export function createApp(options = {}) {
     .audit-detail { color: #334155; word-break: break-all; }
     .audit-meta { color: var(--muted); margin-top: 2px; }
 
+    .usage-kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    .usage-kv {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .usage-kv-label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .usage-kv-num { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
+    .modal-xl { max-width: 960px; }
+    .stats-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    .stats-table-wrap {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #fff;
+      overflow-x: auto;
+      max-height: 440px;
+      overflow-y: auto;
+    }
+    .stats-table-wrap th { position: sticky; top: 0; z-index: 2; padding: 10px 12px; }
+    .stats-table-wrap td { padding: 10px 12px; font-size: 13px; }
+    .rank-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      height: 22px;
+      padding: 0 6px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      background: #f1f5f9;
+      color: #475569;
+    }
+    .rank-num.top { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }
+    .src-link {
+      color: var(--primary);
+      text-decoration: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+    .src-link:hover { text-decoration: underline; }
+    .src-plain {
+      color: #334155;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+    .share-wrap { min-width: 88px; }
+    .share-val { font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; color: #334155; margin-bottom: 3px; }
+    .share-track { width: 100%; height: 4px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }
+    .share-fill { height: 100%; background: var(--primary); border-radius: 999px; }
+    .tag-src-post { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; font-size: 11px; padding: 1px 7px; }
+    .tag-src-tco { background: #f0f9ff; color: #0369a1; border: 1px solid #bae6fd; font-size: 11px; padding: 1px 7px; }
+    .tag-src-neutral { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-size: 11px; padding: 1px 7px; }
+
     .toast {
       position: fixed;
       bottom: 24px;
@@ -3113,6 +3385,7 @@ export function createApp(options = {}) {
       <span id="domainBadge" class="domain-pill"></span>
     </div>
     <div id="navActions" class="nav-actions hidden">
+      <button id="twitterStatsBtn" class="btn btn-outline btn-sm" type="button">来源统计</button>
       <button id="domainsBtn" class="btn btn-outline btn-sm" type="button">域名管理</button>
       <button id="securityBtn" class="btn btn-outline btn-sm" type="button">安全与审计</button>
       <button id="exportBtn" class="btn btn-outline btn-sm" type="button">导出配置</button>
@@ -3414,6 +3687,65 @@ export function createApp(options = {}) {
     <div>
       <div style="font-weight: 600; margin-bottom: 8px; font-size: 14px;">已绑定域名</div>
       <div id="domainsListWrap" class="domain-list"></div>
+    </div>
+  </dialog>
+
+  <!-- 推特来源帖子链接统计排行原生弹窗 -->
+  <dialog id="twitterStatsModal" class="native-dialog modal modal-xl" aria-labelledby="twitterStatsModalTitle" closedby="any">
+    <div class="modal-header">
+      <h1 id="twitterStatsModalTitle">推特来源统计排行</h1>
+      <div style="display: flex; gap: 8px; align-items: center;">
+        <button id="refreshTwitterStatsBtn" class="btn btn-outline btn-sm" type="button">刷新</button>
+        <button id="closeTwitterStatsModalBtn" class="btn btn-outline btn-sm" type="button" aria-label="关闭">关闭</button>
+      </div>
+    </div>
+
+    <div class="sec-box" style="margin-bottom: 14px;">
+      <div style="font-size: 12px; color: #334155; line-height: 1.7;">
+        统计口径：仅记录通过独立 IP 去重且判定为 X / Twitter 来源的真实访问（已过滤爬虫及非推特分流流量）。由于部分浏览器隐私策略限制（Referrer-Policy），仅回传来源域名（如 <code>https://t.co/</code>）而未携带具体帖子路径时，将按来源域名归类显示。
+      </div>
+    </div>
+
+    <div class="usage-kv-grid" style="margin-bottom: 14px;">
+      <div class="usage-kv">
+        <div class="usage-kv-label">累计推特独立点击</div>
+        <div id="twStatTotalClicks" class="usage-kv-num">0</div>
+      </div>
+      <div class="usage-kv">
+        <div class="usage-kv-label">去重来源链接数</div>
+        <div id="twStatTotalSources" class="usage-kv-num">0</div>
+      </div>
+      <div class="usage-kv">
+        <div class="usage-kv-label">涉及路由路径数</div>
+        <div id="twStatTotalRoutes" class="usage-kv-num">0</div>
+      </div>
+    </div>
+
+    <div class="stats-toolbar">
+      <input id="twSearchInput" type="search" class="input" style="flex: 1; min-width: 180px; max-width: 280px;" placeholder="搜索路径或来源链接" />
+      <select id="twRouteFilterSelect" class="select" style="width: auto; min-width: 175px;">
+        <option value="all">全部路由路径</option>
+      </select>
+      <select id="twGroupSelect" class="select" style="width: auto; min-width: 150px;">
+        <option value="route">按路径与来源排行</option>
+        <option value="source">按来源链接汇总</option>
+      </select>
+      <select id="twSortSelect" class="select" style="width: auto; min-width: 145px;">
+        <option value="clicks_desc">按点击量降序</option>
+        <option value="recent_desc">按最近访问降序</option>
+        <option value="clicks_asc">按点击量升序</option>
+      </select>
+      <button id="clearTwitterStatsBtn" type="button" class="btn btn-danger-ghost btn-sm" style="border: 1px solid #fecaca;">清空统计</button>
+    </div>
+
+    <div class="stats-table-wrap">
+      <table>
+        <thead id="twStatsThead"></thead>
+        <tbody id="twStatsTbody"></tbody>
+      </table>
+      <div id="twStatsEmpty" class="empty-state hidden" style="padding: 40px 24px;">
+        暂无符合条件的推特来源访问记录。
+      </div>
     </div>
   </dialog>
 
@@ -3807,6 +4139,17 @@ export function createApp(options = {}) {
           timeDiv.textContent = '最近: ' + formatTime(item.last_accessed_at);
           tdStats.appendChild(clicksDiv);
           tdStats.appendChild(timeDiv);
+          if (item.twitter_source_count > 0) {
+            var srcBtn = document.createElement('button');
+            srcBtn.type = 'button';
+            srcBtn.className = 'link-btn';
+            srcBtn.style.marginTop = '3px';
+            srcBtn.textContent = '来源明细 (' + item.twitter_source_count + ')';
+            srcBtn.onclick = function () {
+              openTwitterStatsModal((item.domain || '*') + '::' + item.slug);
+            };
+            tdStats.appendChild(srcBtn);
+          }
 
           var tdToggle = document.createElement('td');
           var labelSwitch = document.createElement('label');
@@ -4081,6 +4424,8 @@ export function createApp(options = {}) {
         document.getElementById('securityModal').classList.add('hidden');
         var dlg = document.getElementById('domainsModal');
         if (dlg && dlg.open) dlg.close();
+        var twDlg = document.getElementById('twitterStatsModal');
+        if (twDlg && twDlg.open) twDlg.close();
       }
 
       function renderDomainsList() {
@@ -4272,9 +4617,221 @@ export function createApp(options = {}) {
           LINK_TOGGLE: '变更规则状态',
           LINK_LOCK: '变更保护锁状态',
           LINK_DELETE: '删除路由规则',
-          LINK_IMPORT: '批量导入规则'
+          LINK_IMPORT: '批量导入规则',
+          TWITTER_STATS_CLEAR: '清空推特来源统计'
         };
         return map[act] || act;
+      }
+
+      function twitterSourceTypeMeta(tp) {
+        if (tp === 'post') return { label: '帖子链接', cls: 'tag tag-src-post' };
+        if (tp === 'tco_link') return { label: 't.co 短链', cls: 'tag tag-src-tco' };
+        if (tp === 'tco_origin') return { label: 't.co 来源', cls: 'tag tag-src-neutral' };
+        if (tp === 'app') return { label: '客户端来源', cls: 'tag tag-src-neutral' };
+        return { label: '站内页面', cls: 'tag tag-src-neutral' };
+      }
+
+      function formatRouteLabel(domain, slug) {
+        var pathPart = slug === '@' ? '/' : ('/' + slug);
+        return domain && domain !== '*' ? (domain + pathPart) : pathPart;
+      }
+
+      function syncTwitterRouteOptions(availableRoutes, preferredValue) {
+        var sel = document.getElementById('twRouteFilterSelect');
+        var keepVal = preferredValue !== undefined ? preferredValue : (sel.value || 'all');
+        sel.innerHTML = '';
+        var optAll = document.createElement('option');
+        optAll.value = 'all';
+        optAll.textContent = '全部路由路径';
+        sel.appendChild(optAll);
+
+        (availableRoutes || []).forEach(function (r) {
+          var o = document.createElement('option');
+          o.value = (r.domain || '*') + '::' + r.slug;
+          var label = formatRouteLabel(r.domain, r.slug);
+          o.textContent = r.note ? (label + ' (' + r.note + ')') : label;
+          sel.appendChild(o);
+        });
+
+        sel.value = Array.from(sel.options).some(function (o) { return o.value === keepVal; }) ? keepVal : 'all';
+      }
+
+      function renderTwitterStatsTable(data) {
+        var summary = data.summary || {};
+        document.getElementById('twStatTotalClicks').textContent = (summary.totalClicks || 0).toLocaleString();
+        document.getElementById('twStatTotalSources').textContent = (summary.totalSources || 0).toLocaleString();
+        document.getElementById('twStatTotalRoutes').textContent = (summary.totalRoutes || 0).toLocaleString();
+
+        var groupMode = data.group === 'source' ? 'source' : 'route';
+        var thead = document.getElementById('twStatsThead');
+        var tbody = document.getElementById('twStatsTbody');
+        var emptyEl = document.getElementById('twStatsEmpty');
+        thead.innerHTML = '';
+        tbody.innerHTML = '';
+
+        var headTr = document.createElement('tr');
+        var cols = groupMode === 'source'
+          ? ['排名', '来源链接', '来源类型', '涉及路径数', '独立点击', '占比', '最近访问']
+          : ['排名', '访问路径', '来源链接', '来源类型', '独立点击', '占比', '最近访问'];
+        cols.forEach(function (label) {
+          var th = document.createElement('th');
+          th.textContent = label;
+          if (label === '独立点击' || label === '涉及路径数') th.style.textAlign = 'right';
+          headTr.appendChild(th);
+        });
+        thead.appendChild(headTr);
+
+        var items = data.items || [];
+        if (items.length === 0) {
+          emptyEl.classList.remove('hidden');
+          return;
+        }
+        emptyEl.classList.add('hidden');
+
+        items.forEach(function (row, idx) {
+          var tr = document.createElement('tr');
+
+          var tdRank = document.createElement('td');
+          var rankSpan = document.createElement('span');
+          rankSpan.className = idx < 3 ? 'rank-num top' : 'rank-num';
+          rankSpan.textContent = String(idx + 1);
+          tdRank.appendChild(rankSpan);
+          tr.appendChild(tdRank);
+
+          if (groupMode === 'route') {
+            var tdPath = document.createElement('td');
+            tdPath.style.whiteSpace = 'nowrap';
+            var pathWrap = document.createElement('div');
+            pathWrap.style.display = 'flex';
+            pathWrap.style.alignItems = 'center';
+            pathWrap.style.gap = '6px';
+            if (row.domain && row.domain !== '*') {
+              var domTag = document.createElement('span');
+              domTag.className = 'tag tag-domain';
+              domTag.textContent = row.domain;
+              pathWrap.appendChild(domTag);
+            }
+            var slugSpan = document.createElement('span');
+            slugSpan.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+            slugSpan.style.fontWeight = '600';
+            slugSpan.style.color = '#0f172a';
+            slugSpan.textContent = row.slug === '@' ? '/' : ('/' + row.slug);
+            pathWrap.appendChild(slugSpan);
+            tdPath.appendChild(pathWrap);
+            tr.appendChild(tdPath);
+          }
+
+          var tdSrc = document.createElement('td');
+          tdSrc.style.maxWidth = '380px';
+          var rawUrl = String(row.source_url || '');
+          if (rawUrl.indexOf('https://') === 0 || rawUrl.indexOf('http://') === 0) {
+            var linkEl = document.createElement('a');
+            linkEl.className = 'src-link';
+            linkEl.href = rawUrl;
+            linkEl.target = '_blank';
+            linkEl.rel = 'noopener noreferrer nofollow';
+            linkEl.textContent = rawUrl;
+            tdSrc.appendChild(linkEl);
+          } else {
+            var plainEl = document.createElement('span');
+            plainEl.className = 'src-plain';
+            plainEl.textContent = rawUrl;
+            tdSrc.appendChild(plainEl);
+          }
+          tr.appendChild(tdSrc);
+
+          var tdType = document.createElement('td');
+          tdType.style.whiteSpace = 'nowrap';
+          var tpMeta = twitterSourceTypeMeta(row.source_type);
+          var tpTag = document.createElement('span');
+          tpTag.className = tpMeta.cls;
+          tpTag.textContent = tpMeta.label;
+          tdType.appendChild(tpTag);
+          tr.appendChild(tdType);
+
+          if (groupMode === 'source') {
+            var tdCnt = document.createElement('td');
+            tdCnt.style.textAlign = 'right';
+            tdCnt.style.fontVariantNumeric = 'tabular-nums';
+            tdCnt.textContent = String(row.route_count || 0);
+            tr.appendChild(tdCnt);
+          }
+
+          var tdClicks = document.createElement('td');
+          tdClicks.style.textAlign = 'right';
+          tdClicks.style.fontWeight = '600';
+          tdClicks.style.fontVariantNumeric = 'tabular-nums';
+          tdClicks.textContent = (Number(row.clicks) || 0).toLocaleString();
+          tr.appendChild(tdClicks);
+
+          var tdShare = document.createElement('td');
+          var shareWrap = document.createElement('div');
+          shareWrap.className = 'share-wrap';
+          var shareVal = document.createElement('div');
+          shareVal.className = 'share-val';
+          var pct = Number(row.share) || 0;
+          shareVal.textContent = pct.toFixed(1) + '%';
+          var shareTrack = document.createElement('div');
+          shareTrack.className = 'share-track';
+          var shareFill = document.createElement('div');
+          shareFill.className = 'share-fill';
+          shareFill.style.width = Math.min(100, Math.max(0, pct)).toFixed(1) + '%';
+          shareTrack.appendChild(shareFill);
+          shareWrap.appendChild(shareVal);
+          shareWrap.appendChild(shareTrack);
+          tdShare.appendChild(shareWrap);
+          tr.appendChild(tdShare);
+
+          var tdTime = document.createElement('td');
+          tdTime.className = 'time-sub';
+          tdTime.textContent = formatTime(row.last_accessed_at);
+          tr.appendChild(tdTime);
+
+          tbody.appendChild(tr);
+        });
+      }
+
+      async function loadTwitterStats(preferredRouteValue) {
+        var btn = document.getElementById('refreshTwitterStatsBtn');
+        btn.disabled = true;
+        btn.textContent = '加载中';
+        try {
+          var routeVal = preferredRouteValue !== undefined
+            ? preferredRouteValue
+            : (document.getElementById('twRouteFilterSelect').value || 'all');
+          var groupVal = document.getElementById('twGroupSelect').value || 'route';
+          var sortVal = document.getElementById('twSortSelect').value || 'clicks_desc';
+          var kw = document.getElementById('twSearchInput').value.trim();
+
+          var qs = new URLSearchParams();
+          qs.set('group', groupVal);
+          qs.set('sort', sortVal);
+          if (kw) qs.set('q', kw);
+          if (routeVal && routeVal !== 'all') {
+            var sepIdx = routeVal.indexOf('::');
+            if (sepIdx !== -1) {
+              qs.set('domain', routeVal.slice(0, sepIdx));
+              qs.set('slug', routeVal.slice(sepIdx + 2));
+            }
+          }
+
+          var data = await apiFetch('/stats/twitter-sources?' + qs.toString());
+          syncTwitterRouteOptions(data.availableRoutes || [], routeVal);
+          renderTwitterStatsTable(data);
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '刷新';
+        }
+      }
+
+      async function openTwitterStatsModal(routeFilterValue) {
+        var dlg = document.getElementById('twitterStatsModal');
+        document.getElementById('securityModal').classList.add('hidden');
+        if (!dlg.open) dlg.showModal();
+        var targetVal = routeFilterValue !== undefined ? routeFilterValue : 'all';
+        await loadTwitterStats(targetVal);
       }
 
       async function openSecurityModal() {
@@ -4418,6 +4975,39 @@ export function createApp(options = {}) {
         sessionRequiresTotp = Boolean(sess.totpRequired);
         showView('login');
         showToast('已注销全部登录会话');
+      };
+
+      document.getElementById('twitterStatsBtn').onclick = function () { openTwitterStatsModal('all'); };
+      document.getElementById('refreshTwitterStatsBtn').onclick = function () { loadTwitterStats(); };
+      document.getElementById('closeTwitterStatsModalBtn').onclick = function () {
+        var dlg = document.getElementById('twitterStatsModal');
+        if (dlg && dlg.open) dlg.close();
+      };
+      document.getElementById('twRouteFilterSelect').onchange = function () { loadTwitterStats(); };
+      document.getElementById('twGroupSelect').onchange = function () { loadTwitterStats(); };
+      document.getElementById('twSortSelect').onchange = function () { loadTwitterStats(); };
+      var twSearchTimer = null;
+      document.getElementById('twSearchInput').oninput = function () {
+        clearTimeout(twSearchTimer);
+        twSearchTimer = setTimeout(function () { loadTwitterStats(); }, 220);
+      };
+      document.getElementById('clearTwitterStatsBtn').onclick = async function () {
+        var routeVal = document.getElementById('twRouteFilterSelect').value || 'all';
+        var confirmMsg = routeVal === 'all'
+          ? '确认清空全部路由路径下的推特来源统计记录？'
+          : '确认清空当前所选路径下的推特来源统计记录？';
+        if (!window.confirm(confirmMsg)) return;
+        try {
+          var body = routeVal === 'all'
+            ? { clear_all: true }
+            : { domain: routeVal.split('::')[0], slug: routeVal.split('::')[1] };
+          await apiFetch('/stats/twitter-sources', { method: 'DELETE', body: body });
+          showToast('已清空推特来源统计记录');
+          await loadTwitterStats();
+          await loadLinks();
+        } catch (err) {
+          showToast(err.message, true);
+        }
       };
 
       document.getElementById('domainsBtn').onclick = openDomainsModal;
@@ -4710,27 +5300,47 @@ export function createApp(options = {}) {
     return /Twitterbot/i.test(String(ua));
   }
 
-  function isFromTwitterTraffic(ua, referer) {
+  function extractTwitterSourceInfo(ua, referer) {
     const cleanUa = String(ua || '').trim();
-    if (isTwitterBot(cleanUa)) return false;
+    if (isTwitterBot(cleanUa)) return null;
 
     const cleanRef = String(referer || '').trim();
     if (cleanRef) {
       if (/^android-app:\/\/com\.twitter\.android(?:\/|$)/i.test(cleanRef)) {
-        return true;
+        return { url: 'android-app://com.twitter.android/', type: 'app' };
       }
       try {
         const refUrl = new URL(cleanRef);
         if (refUrl.protocol === 'https:' || refUrl.protocol === 'http:') {
           const host = refUrl.hostname.toLowerCase();
+          if (host === 't.co') {
+            const cleanPath = refUrl.pathname.replace(/\/+$/, '');
+            const mTco = cleanPath.match(/^\/([A-Za-z0-9_-]{1,64})$/);
+            if (mTco) {
+              return { url: `https://t.co/${mTco[1]}`, type: 'tco_link' };
+            }
+            return { url: 'https://t.co/', type: 'tco_origin' };
+          }
           if (
-            host === 't.co' ||
             host === 'x.com' ||
             host.endsWith('.x.com') ||
             host === 'twitter.com' ||
             host.endsWith('.twitter.com')
           ) {
-            return true;
+            const cleanPath = refUrl.pathname.replace(/\/+$/, '');
+            const mWebStatus = cleanPath.match(/^\/i\/(?:web\/)?status\/(\d{1,30})(?:\/|$)/i);
+            if (mWebStatus) {
+              return { url: `https://x.com/i/web/status/${mWebStatus[1]}`, type: 'post' };
+            }
+            const mUserStatus = cleanPath.match(/^\/([A-Za-z0-9_]{1,30})\/status\/(\d{1,30})(?:\/|$)/i);
+            if (mUserStatus) {
+              return {
+                url: `https://x.com/${mUserStatus[1].toLowerCase()}/status/${mUserStatus[2]}`,
+                type: 'post',
+              };
+            }
+            const normalizedPath = cleanPath ? cleanPath.slice(0, 260) : '/';
+            return { url: `https://x.com${normalizedPath}`.slice(0, 300), type: 'x_page' };
           }
         }
       } catch {
@@ -4738,14 +5348,23 @@ export function createApp(options = {}) {
       }
     }
 
-    if (
-      cleanUa &&
-      /(?:TwitterAndroid|Twitter for iPhone|Twitter for iPad|TwitterIpad|\bTwitter\/\d)/i.test(cleanUa)
-    ) {
-      return true;
+    if (cleanUa) {
+      if (/Twitter for iPhone|Twitter for iPad|TwitterIpad/i.test(cleanUa)) {
+        return { url: 'app://twitter-ios', type: 'app' };
+      }
+      if (/TwitterAndroid/i.test(cleanUa)) {
+        return { url: 'app://twitter-android', type: 'app' };
+      }
+      if (/\bTwitter\/\d/i.test(cleanUa)) {
+        return { url: 'app://x-client', type: 'app' };
+      }
     }
 
-    return false;
+    return null;
+  }
+
+  function isFromTwitterTraffic(ua, referer) {
+    return Boolean(extractTwitterSourceInfo(ua, referer));
   }
 
   const KNOWN_BOT_UA_RE =
@@ -5054,6 +5673,11 @@ export function createApp(options = {}) {
       const dedupInfo = stmts.insertClickIp.run(domain, slug, ipHash);
       if (Number(dedupInfo.changes) > 0) {
         stmts.recordClick.run(nowIso, domain, slug);
+        const refererHeader = reqHeaders ? String(reqHeaders.referer || '') : '';
+        const twitterSrc = extractTwitterSourceInfo(userAgent, refererHeader);
+        if (twitterSrc) {
+          stmts.upsertTwitterSource.run(domain, slug, twitterSrc.url, twitterSrc.type, nowIso);
+        }
       } else {
         stmts.touchLastAccessed.run(nowIso, domain, slug);
       }

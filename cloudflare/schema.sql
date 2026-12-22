@@ -41,6 +41,18 @@ CREATE TABLE IF NOT EXISTS link_click_ips (
   PRIMARY KEY (domain, slug, ip_hash)
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS link_twitter_sources (
+  domain TEXT NOT NULL DEFAULT '*',
+  slug TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  source_type TEXT NOT NULL DEFAULT 'x_page',
+  clicks INTEGER NOT NULL DEFAULT 0,
+  last_accessed_at TEXT,
+  PRIMARY KEY (domain, slug, source_url)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_link_twitter_sources_clicks ON link_twitter_sources(clicks DESC);
+
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   pw_fingerprint TEXT NOT NULL,
